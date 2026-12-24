@@ -2,6 +2,149 @@
 
 All notable public-release changes are documented here.
 
+## [0.1.6] - 2026-12-25
+
+### Added
+
+- Note-generation modes, selected with `--mode` in both `note_pipe.py` and
+  `note_batch.py`. `standard` is the default and keeps the free writer chain,
+  long-transcript chunking, and `long-material` handling. `high_quality` writes the whole
+  note in one pass, uses only its own routes, and ignores `--provider`, `--model`,
+  `--profile`, `--critic-provider`, `--critic-model`, and the batch `--providers` list.
+  A third value, `subscription`, is present but blocked in this version. `.run.json`
+  records `generation_mode`.
+- `--mode high_quality`: one writer route and an ordered critic list that you configure
+  privately (`HIGH_QUALITY_WRITER_ROUTE`, `HIGH_QUALITY_CRITIC_ROUTES`, optional
+  `HIGH_QUALITY_CRITIC_DAILY_CAPS`). It ships unconfigured and stops with an error until
+  both routes are set. Writer requests are capped at 20 per Pacific-time day, counted
+  locally before each call, so failed calls and repairs also count. When the cap is
+  reached, `note_pipe.py` asks before switching to `standard`
+  (`--approve-standard-fallback` answers yes in advance); without consent, or with
+  `--non-interactive`, it exits with code 4 and makes no call. The free pool never
+  replaces an exhausted critic list; the note is saved with `"verified": false`. The routes
+  accept API providers only: a subscription vendor (`agy`, `codex`, `claude`, `grok`) is
+  refused with exit code 1 before any model call and without using the daily cap.
+- Recollection routing: input whose Sipher `meta.verdict` or `meta.content_label` is
+  `challenge` or `failed` no longer becomes a note. `note_pipe.py` appends the item to
+  `recollect.jsonl` (`--recollect-list` overrides the path) and exits with code 5 before
+  any model call; `note_batch.py` records it as `recollect_required`.
+- `NOTEFACTORY_QUOTA_STATE_PATH` overrides the daily counter file, which otherwise lives
+  at `%LOCALAPPDATA%/NoteFactory/quota_state.json` on Windows or under
+  `$XDG_STATE_HOME` / `~/.local/state/notefactory/` on POSIX.
+- `note_batch.py --dry-run` (for `--out` staging queues, resolving `--batch-out-log-dir` before `--out`)
+  and `--vault` without `--commit-vault` (for vault queues) preview target filenames,
+  unified `source_kind`, round-robin provider assignments, and queue duplicates (plus vault
+  name rules and collisions in `--vault` mode) without fetching, calling models, or writing
+  to the vault, writing `dry_run_manifest.jsonl` and `dry_run_summary.json` when `--out` or
+  `--batch-out-log-dir` is given.
+- External JSON run record layer (`note_run_record.py`, schema `notefactory-run-record/v1`)
+  with `validate_run_record_payload` schema, version, path, and SHA-256 checks.
+- Separate critic provenance fields in `.run.json` (`critic_provider`, `critic_model`,
+  `critic_model_reported`, `critic_finish_reason`, `critic_requested_provider`,
+  `critic_requested_model`, `critic_fallback_policy`, and `critic_receipts`) independent
+  from writer provenance.
+- Optional `lens` (`source_fidelity`, `grammar`, `humanizer`) and `rule_id` structured fields
+  on `text_post` critic findings while rejecting unknown `lens` strings on validation.
+
+### Changed
+
+- In `high_quality` mode, critic findings are checked against the
+  source before they count. Of the critic's findings, only those confirmed as unsupported,
+  or a dense cluster of borderline ones, can trigger the single repair pass (failed gates
+  still can); other borderline findings are reported without editing the note. After a repair, a source-based check without a model call looks for
+  rejected wording that is still in the note. The critic reviews long notes in up to three
+  sections (over 150 KB of source) or two (long notes).
+- Critic prompts in every mode now ask for a defect type and a verbatim source quote, and
+  target dropped qualifiers, misattributed benefits or tools, and facts added from outside
+  the source.
+- The writer is told to correct transcription errors that the title, description, or
+  context settles, and each correction pair it reports is stored as `stt_normalizations` in
+  `.run.json`. It is told to show unclear spellings once with the original and to leave
+  numbers, quantities, and multipliers as transcribed.
+- Collection-status details now belong in `.run.json`. The writer is told to keep them out
+  of the note, except for one closing `> 참고: ...` line about a limit the reader needs.
+- Calls made with `--allow-paid-fallback` now report token usage when the dispatcher returns
+  it, and run without the host's hooks and instruction files (Codex, Claude) and without its
+  MCP servers (Claude).
+- Verbatim preservation of copyable material now applies to closed code fences and to
+  blocks that follow an explicit `prompt:` / `프롬프트:` label (160 characters or more).
+  Site menus and ordinary prose that merely start with words such as "Create" are no
+  longer forced into the note.
+- A section that only repeats buttons, menus, or tabs from a screenshot is now a gate
+  finding (`ocr_ui_dump`) that triggers repair. Sections holding prompts, templates, code,
+  or commands are exempt.
+- Generated `.md` notes now contain only Markdown note content without leading HTML
+  execution/verification metadata comments. Provenance, `verified` status, `blocking_failure`
+  details, token totals, collection-status labels, block densities, and structured diagnostics
+  are written to an external JSON run record (`notefactory-run-record/v1`): `<note>.run.json`
+  next to `--out` notes, or outside the vault (`%LOCALAPPDATA%/NoteFactory/runs/` on Windows,
+  `$XDG_STATE_HOME` / `~/.local/state/notefactory/runs/` on POSIX, or `NOTEFACTORY_RUNS_DIR`)
+  when writing into an Obsidian vault so only `.md` files enter the vault. Batch
+  verification and promotion validate and rebind these run records by `note_path` and
+  `note_sha256`.
+- `note_pipe.py` now accepts captionless multi-slide authored `ocr_text` card-news and
+  `author_thread` inputs as `text_post` when `body_text` is empty. `note_pipe.py` and
+  `note_batch.py` share one `is_empty_no_speech_payload` check so `no_speech` skipping/exit 3
+  applies only when `transcript` and all usable authored `text_post` fields (`body_text`,
+  `author_thread`, and authored `ocr_text`) are empty.
+- `text_post` synthesis passes pre-assembled primary prose (`primary_source_text`) and
+  structured enumeration source (`enumeration_source_text`) derived from the active
+  writer payload (including compact `long-material` cache inputs and restoring original
+  primary inputs on fallback) directly to validation and harness gates without re-splitting
+  `[인용 글]` or `[OCR 텍스트]` delimiter strings inside body prose, enforces per-block
+  density markers (`source-block-density`) when running assembled block inputs, preserves
+  OCR slide enumeration for short-caption (`< 100` chars) card-news with substantial OCR
+  while isolating supplementary `[OCR 텍스트]` from long-prose plan anchors, separates tail
+  `[인용 글]` and `[인용 글 OCR 텍스트]` sections while ignoring fenced code blocks in fallback
+  scans, and excludes third-party comment OCR.
+- Long-material preservation enforces full normalized literal-block equivalence
+  (`extract_preserved_spans` and `verify_preserved_spans`: normalized full text preserving
+  first-line indentation, length, SHA-256, and multiplicity) on both cached marker
+  rendering (triggering whole-source fallback on mismatch while accumulating initial-pass
+  tokens, pass history, `writer_receipts`/`critic_receipts` and requested/reported route lists
+  without double-counting elapsed time or double-nesting `mixed(...)` labels, and respecting
+  variable-length nested fences during cleanup) and fallback execution, failing with
+  `"verified": false` when any preserved block is missing or truncated.
+- `note_batch.py` unifies `source_kind` detection by delegating `infer_source_kind`
+  directly to `note_pipe.select_source_kind`.
+- Public tarball packaging (`make-dist.ps1`, `make-dist.sh`, and `.gitattributes`)
+  excludes repository agent instructions (`CLAUDE.md`), requires `long_material.py`,
+  `note_quota.py`, and `subscription_mode.py` alongside `note_run_record.py`, forces
+  `core.autocrlf=false` and `core.eol=lf` during `git archive`, and verifies zero CRLF files inside every generated archive.
+
+### Fixed
+
+- Timestamps written as `[HH:MM:SS]` or `[MM:SS]` are normalized and verified like
+  `[t=...]`, and removing an unverifiable timestamp no longer leaves empty backticks,
+  dangling range marks, or empty parentheses. Code fences and Markdown links are untouched.
+- File names such as `eslint.config.js` are no longer treated as URLs, and a file name
+  listed in a link section is now reported for repair.
+- Excluded each post's own metadata `source` URL from `[원문 URL]` synthesis input
+  injection and automatic required-URL contracts, and excluded `quoted` blocks from short
+  unrelated-transcript suppression evidence so valid short transcripts are not dropped.
+- Recorded `"verified": false` and `blocking_failure` in `.run.json` before raising
+  `InflationDetectedError` or blocking `UnverifiedNoteError`, and blocked such exit-1 items
+  from batch vault promotion even with `--allow-unverified-vault`.
+- Rolled back promoted vault files and tracked `VaultPromotionError.file_left_in_vault` in
+  `note_batch.py` when copy or `rebind_run_record` fails so missing-file rollbacks do not
+  consume vault write caps while unremoved partial vault files consume caps and set
+  `vault_written: true`.
+- Isolated `repair` trigger filtering so cross-axis critic findings do not contaminate
+  repair passes, rejected unhashable/non-string arbiter `verdict` values as `invalid_schema`
+  instead of raising `TypeError`, and preserved full `critic_findings` diagnostics in `.run.json`.
+
+### Known limitations
+
+- Subscription mode is blocked: its note quality has not met the maintainer's bar yet.
+  `--mode subscription` prints a notice and exits with code 1 in `note_pipe.py` and
+  `note_batch.py` (including `--dry-run` and `--subscription-estimate-only`), with no model
+  call, quota lookup, or note. The `--subscription-*` options are accepted but have no
+  effect, and no option or environment variable unlocks the mode.
+- The daily counter covers one computer's state file. It does not see requests made with
+  the same key elsewhere.
+- `note_batch.py` does not raise its exit code for `recollect_required` or
+  `deferred_quota` items. Check `summary.json` for them.
+
 ## [0.1.5] - 2026-11-18
 
 Fix-only release: the dispatcher path fix below. Without `SECOND_OPINION_DISPATCH`,

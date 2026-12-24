@@ -76,6 +76,20 @@ _INLINE_TS_RE = re.compile(r"\[(?P<body>\d{1,2}(?::\d{2}){1,2})\]")
 #: 전제로 non-greedy 없이 `[^\]]*`를 사용한다.
 _NOTE_TS_TOKEN_RE = re.compile(r"\[t=(?P<body>[^\]]*)\]")
 
+#: `[t=` 접두 없이 작성된 bare `[HH:MM:SS]` / `[MM:SS]` 타임스탬프 후보.
+#: 위키링크(`[[...]]`)와 구분하기 위해 앞뒤 추가 대괄호를 제외한다.
+_BARE_TS_TOKEN_RE = re.compile(
+    r"(?<!\[)\[(?P<body>\d{1,2}:\d{2}(?::\d{2})?)\](?!\])"
+)
+
+#: 마크다운 링크(인라인·이미지·참조 링크·참조 정의) 구간 탐지용 정규식.
+_MD_LINK_SPAN_RE = re.compile(
+    r"!?\[[^\]]*\]\([^)\n]*\)"
+    r"|!?\[[^\]]*\]\[[^\]]*\]"
+    r"|^[ \t]*\[[^\]]+\]:[ \t]+\S+",
+    re.MULTILINE,
+)
+
 #: 불확실 마커(opus 스타일): `xx` 플레이스홀더가 포함된 시각 표기.
 #: 예: `[t=01:55:xx? — 아래 Caveats 참조]`, `[t=00:26:xx?]`.
 _UNCERTAIN_MARKER_RE = re.compile(r"xx", re.IGNORECASE)
@@ -117,14 +131,17 @@ _FENCE_BLOCK_RE = re.compile(r"(?m)^\s*```.*?^\s*```", re.DOTALL)
 # 원문에 그대로 써야 하는 자료가 있을 때, 요약이 그 실물을 덮어버리지 않게
 # 잡는 결정론 게이트다. 프롬프트·템플릿·코드·체크리스트라는 말만 언급한 글은
 # 대상이 아니다. 실제 지시문 본문이 충분한 길이로 수집됐을 때만 발동한다.
-_LITERAL_ARTIFACT_CUE_RE = re.compile(
-    r"(?i)(?:프롬프트|prompt|템플릿|template|체크리스트|checklist|코드|code)"
-)
-_LITERAL_ARTIFACT_START_RE = re.compile(
-    r"(?im)^(?:please|create|write|generate|make|build|use)\b"
+_LITERAL_ARTIFACT_LABEL_RE = re.compile(
+    r"(?im)^[ \t]*(?:\*\*)?(?:프롬프트|prompt)(?:\*\*)?[ \t]*[:：][ \t]*"
 )
 _LITERAL_ARTIFACT_STOP_RE = re.compile(
     r"(?im)^\s*(?:더 보기|show more|편집)\s*$"
+)
+_LITERAL_ARTIFACT_BOUNDARY_RE = re.compile(
+    r"(?m)^(?:---\s*$|\[(?:수집 상태|원문 URL|영상 정보|설명란|전사|본문|원저자 연속글|원저자 댓글|OCR 텍스트|인용 글|인용 글 OCR 텍스트)\]\s*$)"
+)
+_LITERAL_ARTIFACT_TRAILING_LABEL_RE = re.compile(
+    r"(?m)\n\s*\n[^\n:：]{1,30}[:：]\s*\n"
 )
 _LITERAL_ARTIFACT_SECTION_RE = re.compile(
     r"(?im)^##\s+.*(?:프롬프트|prompt|템플릿|template|체크리스트|checklist|코드|code)"
@@ -136,10 +153,65 @@ _LITERAL_ARTIFACT_TOKEN_COVERAGE = 0.6
 _SOURCE_URL_RE = re.compile(
     r"(?:https?://[^\s<>()\[\]{}\"']+|"
     r"(?<![@A-Za-z0-9.-])(?:[A-Za-z0-9-]+\.)+(?:com|org|net|dev|io|ai|co|kr)"
-    r"[^\s<>()\[\]{}\"']*)",
+    r"(?=$|[^A-Za-z0-9_.-]|\.(?![A-Za-z0-9]))"
+    r"(?:[:/#?][^\s<>()\[\]{}\"']*)?)",
     re.IGNORECASE,
 )
 _URL_SECTION_RE = re.compile(r"(?im)^##\s+.*(?:링크|url|URL|자료|repository|저장소)")
+_LINK_ONLY_SECTION_RE = re.compile(r"(?im)^##\s+.*(?:링크|(?<![A-Za-z])url(?![A-Za-z]))")
+_COPYABLE_ARTIFACT_SECTION_RE = re.compile(
+    r"(?:프롬프트|템플릿|체크리스트|코드|명령어|스크립트|"
+    r"(?<![A-Za-z])(?:prompt|template|checklist|code|command|script)s?(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+_QUOTED_REF_SECTION_RE = re.compile(r"인용\s*글\s*참고", re.IGNORECASE)
+# 스스로 덤프임을 명시한 제목만 본문과 무관하게 적발한다.
+_EXPLICIT_OCR_UI_DUMP_HEADING_RE = re.compile(
+    r"(?:ocr\s*원문\s*표기|ui\s*덤프|화면\s*(?:캡처\s*)?(?:ocr\s*)?덤프)",
+    re.IGNORECASE,
+)
+# 그 밖의 UI·화면 관련 제목은 본문에 화면 글자(chrome_hits)가 몰려 있을 때만 적발한다.
+_OCR_UI_DUMP_HEADING_RE = re.compile(
+    r"(?:"
+    r"ocr\s*원문"
+    r"|ui\s*(?:원문|문구|텍스트|표기|요소|버튼|메뉴)"
+    r"|화면\s*(?:캡처\s*)?(?:ocr\s*)?(?:원문|버튼|메뉴|ui)"
+    r"|(?:버튼|메뉴|탭|내비게이션)[^\n]{0,20}(?:목록|원문|표기|덤프|문구|캡처)"
+    r"|(?:목록|원문|표기|덤프|문구|캡처)[^\n]{0,20}(?:버튼|메뉴|탭|내비게이션)"
+    r")",
+    re.IGNORECASE,
+)
+_UI_CHROME_TOKEN_RE = re.compile(
+    r"(?:"
+    r"sign\s*in|sign\s*up|log\s*in|log\s*out|sign\s*out"
+    r"|star|fork|watch|issues|pull\s*requests?|actions|projects|security|insights|settings|code"
+    r"|download|upload|copy|share|save|cancel|submit|close|menu|home|search|notifications?"
+    r"|profile|follow|subscribe|like|reply|repost|bookmark|more|show\s*more|read\s*more"
+    r"|edit|delete|next|back|done|apply|export|import|continue|skip|get\s*started|try\s*free"
+    r"|로그인|회원\s*가입|가입\s*하기|로그아웃|더\s*보기|공유|저장|취소|확인|닫기|검색|알림|설정"
+    r"|홈|메뉴|프로필|팔로우|구독|좋아요|답글|북마크|복사|다운로드|내보내기|가져오기"
+    r"|새로\s*만들기|편집|삭제|업로드|파일\s*선택|뒤로|다음|완료|적용|시작\s*하기|계속"
+    r")(?:\s*\d+(?:\.\d+)?[kmb]?)?",
+    re.IGNORECASE,
+)
+_CLI_COMMAND_LINE_RE = re.compile(
+    r"(?:^\$\s+\S|"
+    r"\b(?:npm|pnpm|yarn|npx|pip3?|uv|git|curl|wget|python3?|node|docker|brew|apt|cd)\s+\S|"
+    r"\bexport\s+[A-Za-z_][A-Za-z0-9_]*=|"
+    r"\bset\s+(?:-[a-zA-Z]+|[A-Za-z_][A-Za-z0-9_]*=))"
+)
+_PROSE_END_RE = re.compile(
+    r"(?:[.!?]$|\s+\S*(?:니다|세요|십시오|다|요|음|함|됨|임)$)"
+)
+_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_H2_LINE_RE = re.compile(r"^##\s+(?P<title>.+?)\s*$")
+_UI_ROW_SEP_RE = re.compile(r"\s*[·|>›/]\s*")
+_BARE_FILENAME_ENTRY_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])?\s*[`*_]*"
+    r"(?P<name>[A-Za-z0-9._-]+\.(?:js|mjs|cjs|ts|tsx|jsx|json|ya?ml|toml|md|txt|py|rs|go|sh|bat|ps1|css|scss|html?|xml|lock|map|cfg|ini|env|csv|sql|log))"
+    r"[`*_]*(?=$|\s|[—–:：-])",
+    re.IGNORECASE,
+)
 _SOURCE_NUMBERED_ITEM_RE = re.compile(
     r"(?m)^\s*(?:#{1,6}\s*)?(?P<number>\d+)[.)]\s+(?P<body>\S.+)$"
 )
@@ -147,6 +219,151 @@ _NOTE_NUMBERED_ITEM_RE = re.compile(
     r"(?m)^\s*(?:#{1,6}\s*)?(?P<number>\d+)[.)]\s+(?P<body>\S.+)$"
 )
 _SOURCE_NUMBERED_MIN_ITEMS = 2
+
+_TEXT_POST_BLOCK_LABEL_RE = re.compile(
+    r"^\[(?P<label>수집 상태|본문|원저자 연속글|원저자 댓글|OCR 텍스트|인용 글|인용 글 OCR 텍스트)\]\s*$"
+)
+_QUOTED_BLOCK_LABELS = frozenset({"인용 글", "인용 글 OCR 텍스트"})
+_PRIMARY_BODY_LABELS = frozenset({"본문", "원저자 연속글"})
+_PRIMARY_SECTION_LABELS = frozenset({"수집 상태", "본문", "원저자 연속글", "원저자 댓글", "OCR 텍스트"})
+_CARD_NEWS_CAPTION_MAX_CHARS = 100
+_CARD_NEWS_OCR_MIN_CHARS = 40
+_OPEN_FENCE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)$")
+
+
+def _assembled_block_headers(lines: list[str]) -> list[tuple[int, str]]:
+    """코드펜스 밖의 소스 조립 구분(`---` 직후 또는 문서 첫 비공백 줄) 블록 헤더만 추린다."""
+    first_non_empty = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+    if first_non_empty is None:
+        return []
+    headers: list[tuple[int, str]] = []
+    prev_non_empty_idx: int | None = None
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for idx, line in enumerate(lines):
+        if in_fence:
+            stripped_fence = line.strip(" \t")
+            if len(stripped_fence) >= fence_len and stripped_fence == fence_char * len(stripped_fence):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        fence_match = _OPEN_FENCE_RE.match(line)
+        if fence_match is not None:
+            fence_token = fence_match.group("fence")
+            info_token = fence_match.group("info").strip()
+            if not (fence_token[0] == "`" and "`" in info_token):
+                in_fence = True
+                fence_char = fence_token[0]
+                fence_len = len(fence_token)
+                prev_non_empty_idx = idx
+                continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _TEXT_POST_BLOCK_LABEL_RE.match(stripped)
+        if match is not None:
+            is_doc_start = idx == first_non_empty
+            has_hr_before = prev_non_empty_idx is not None and lines[prev_non_empty_idx].strip() == "---"
+            if is_doc_start or has_hr_before:
+                headers.append((idx, match.group("label")))
+        prev_non_empty_idx = idx
+    return headers
+
+
+def _trim_preceding_hr(kept_lines: list[str]) -> None:
+    while kept_lines and not kept_lines[-1].strip():
+        kept_lines.pop()
+    if kept_lines and kept_lines[-1].strip() == "---":
+        kept_lines.pop()
+        while kept_lines and not kept_lines[-1].strip():
+            kept_lines.pop()
+
+
+def strip_quoted_source_blocks(source: str) -> str:
+    """문자열 폴백: 원글 필수 보존·구조 하한 판정에서 피인용 참조 블록([인용 글]·[인용 글 OCR 텍스트])을 제외한다.
+
+    코드펜스 내부의 표식을 무시하고, 원글 구역이 나온 뒤 조립 구분선(`---`)
+    다음에 시작하는 첫 피인용 구역에서 잘라 피인용 안쪽의 가짜 `[본문]` 예시가
+    피인용 링크를 되살리지 않도록 한다.
+    """
+    if "[인용 글" not in source:
+        return source
+
+    lines = source.splitlines()
+    headers = _assembled_block_headers(lines)
+    if not headers:
+        return source
+
+    cut_line: int | None = None
+    for _line_idx, label in headers:
+        if label in _QUOTED_BLOCK_LABELS:
+            cut_line = _line_idx
+            break
+
+    if cut_line is None:
+        return source
+
+    kept_lines = list(lines[:cut_line])
+    _trim_preceding_hr(kept_lines)
+    return "\n".join(kept_lines)
+
+
+def _block_body_char_counts(lines: list[str], headers: list[tuple[int, str]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for pos, (start_idx, label) in enumerate(headers):
+        end_idx = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
+        body_lines = list(lines[start_idx + 1 : end_idx])
+        if pos + 1 < len(headers):
+            _trim_preceding_hr(body_lines)
+        text = "\n".join(body_lines).strip()
+        counts[label] = counts.get(label, 0) + len(text)
+    return counts
+
+
+def should_preserve_cardnews_ocr(prose_chars: int, ocr_chars: int) -> bool:
+    """단문 안내 캡션(<100자) + 실질 OCR 카드뉴스(>= max(40, prose*2)) 여부."""
+    return prose_chars < _CARD_NEWS_CAPTION_MAX_CHARS and ocr_chars >= max(
+        _CARD_NEWS_OCR_MIN_CHARS, prose_chars * 2
+    )
+
+
+def strip_supplementary_ocr_blocks(source: str, *, primary_already_isolated: bool = False) -> str:
+    """실질적 주 본문(`[본문]`·`[원저자 연속글]`)이 있을 때만 보조 `[OCR 텍스트]` 블록을 제외한다.
+
+    무캡션 카드뉴스는 물론, 한 줄 안내 캡션(<100자) 뒤에 본론 역할의 실질적
+    `[OCR 텍스트]`가 이어지는 카드뉴스에서는 `[OCR 텍스트]`를 원문 그대로 보존한다.
+    """
+    primary = source if primary_already_isolated else strip_quoted_source_blocks(source)
+    if "[OCR 텍스트]" not in primary:
+        return primary
+
+    lines = primary.splitlines()
+    headers = _assembled_block_headers(lines)
+    if not any(label in _PRIMARY_BODY_LABELS for _idx, label in headers):
+        return primary
+
+    counts = _block_body_char_counts(lines, headers)
+    prose_chars = counts.get("본문", 0) + counts.get("원저자 연속글", 0)
+    ocr_chars = counts.get("OCR 텍스트", 0)
+    if should_preserve_cardnews_ocr(prose_chars, ocr_chars):
+        return primary
+
+    header_map = {idx: label for idx, label in headers}
+    kept_lines: list[str] = []
+    skipping_ocr = False
+    for idx, line in enumerate(lines):
+        label = header_map.get(idx)
+        if label == "OCR 텍스트":
+            _trim_preceding_hr(kept_lines)
+            skipping_ocr = True
+            continue
+        if label is not None:
+            skipping_ocr = False
+        if not skipping_ocr:
+            kept_lines.append(line)
+    return "\n".join(kept_lines)
 
 
 @dataclass(frozen=True)
@@ -250,8 +467,171 @@ def _classify_ts_body(body: str) -> tuple[int, int, int] | None:
     return None
 
 
-def normalize_timestamps(note: str) -> tuple[str, list[Finding]]:
-    """노트 안의 모든 `[t=...]` 토큰을 `[t=HH:MM:SS]`로 재작성한다.
+def _fenced_code_spans(text: str) -> list[tuple[int, int]]:
+    """닫힌(paired) 코드 펜스(```` ``` ```` / `~~~`)의 `(start, end)` 구간 목록을 반환한다."""
+    spans: list[tuple[int, int]] = []
+    in_fence = False
+    fence_start = 0
+    fence_char = ""
+    fence_len = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_end = offset + len(line)
+        body = line.rstrip("\r\n")
+        if in_fence:
+            stripped_fence = body.strip(" \t")
+            if len(stripped_fence) >= fence_len and stripped_fence == fence_char * len(stripped_fence):
+                spans.append((fence_start, line_end))
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+        else:
+            fence_match = _OPEN_FENCE_RE.match(body)
+            if fence_match is not None:
+                fence_token = fence_match.group("fence")
+                info_token = fence_match.group("info").strip()
+                if not (fence_token[0] == "`" and "`" in info_token):
+                    in_fence = True
+                    fence_start = offset
+                    fence_char = fence_token[0]
+                    fence_len = len(fence_token)
+        offset = line_end
+    return spans
+
+
+def _span_overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    for lo, hi in spans:
+        if start < hi and end > lo:
+            return True
+    return False
+
+
+def _markdown_link_spans(
+    text: str, fenced_spans: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """코드 펜스 밖의 마크다운 링크·이미지·참조 정의 `(start, end)` 구간을 수집한다."""
+    return [
+        (m.start(), m.end())
+        for m in _MD_LINK_SPAN_RE.finditer(text)
+        if not _span_overlaps_any(m.start(), m.end(), fenced_spans)
+    ]
+
+
+def _classify_bare_ts_body(body: str) -> tuple[int, int, int] | None:
+    """bare `[HH:MM:SS]` / `[MM:SS]` 안쪽 문자열을 유효 범위 내 `(h, m, s)`로 해석한다."""
+    parts = body.split(":")
+    if len(parts) == 3:
+        h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
+        if 0 <= h <= 99 and 0 <= m <= 59 and 0 <= s <= 59:
+            return h, m, s
+        return None
+    if len(parts) == 2:
+        m, s = int(parts[0]), int(parts[1])
+        if 0 <= m <= 59 and 0 <= s <= 59:
+            return 0, m, s
+        return None
+    return None
+
+
+def _pick_ts_removal_sentinel(text: str) -> str:
+    base = "\x00TS_REMOVED\x00"
+    if base not in text:
+        return base
+    idx = 0
+    while f"\x00TS_REMOVED_{idx}\x00" in text:
+        idx += 1
+    return f"\x00TS_REMOVED_{idx}\x00"
+
+
+def _unwrap_empty_single_backtick_spans(text: str, sentinel: str) -> str:
+    """각 줄에서 실제 짝이 맞는 단일 백틱 코드스팬 중 내부가 `sentinel`만 남은 것만 벗긴다.
+
+    인접한 별도 코드스팬(예: `` `ChatGPT` S `Claude` ``)의 닫는 백틱과 여는 백틱을
+    잘못 한 쌍으로 묶어 병합하는 오동작(F3)을 방지하기 위해 줄 단위 토큰 스캔을 사용한다.
+    """
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if sentinel not in line or "`" not in line:
+            out_lines.append(line)
+            continue
+        result: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            if line[i] != "`":
+                result.append(line[i])
+                i += 1
+                continue
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            tick_len = j - i
+            close = line.find("`" * tick_len, j)
+            # 같은 길이의 닫는 백틱 런(앞뒤로 추가 백틱이 붙지 않은)을 찾는다.
+            while close != -1 and (
+                (close > j and line[close - 1] == "`")
+                or (close + tick_len < n and line[close + tick_len] == "`")
+            ):
+                close = line.find("`" * tick_len, close + 1)
+            if close == -1:
+                result.append(line[i:j])
+                i = j
+                continue
+            inner = line[j:close]
+            if tick_len == 1 and inner.strip(" \t") == sentinel:
+                result.append(sentinel)
+            else:
+                result.append(line[i : close + tick_len])
+            i = close + tick_len
+        out_lines.append("".join(result))
+    return "".join(out_lines)
+
+
+def _cleanup_removed_ts_artifacts(text: str, sentinel: str) -> str:
+    """제거된 타임스탬프 위치 주변의 빈 백틱·고아 범위 기호(`~`/`-`)·빈 괄호를 정리한다."""
+    s_esc = re.escape(sentinel)
+    left_range_re = re.compile(rf"(\[t=[^\]]+\]`?)[ \t]*[~〜\-–][ \t]*{s_esc}")
+    right_range_re = re.compile(
+        rf"{s_esc}[ \t]*[~〜\-–][ \t]*(?=`?\[t=|`?{s_esc})"
+    )
+    empty_paren_re = re.compile(rf"\([ \t]*{s_esc}[ \t]*\)")
+    trailing_comma_re = re.compile(
+        rf"(\[t=[^\]]+\]`?)[ \t]*,[ \t]*{s_esc}(?=[ \t]*(?:[.,;:!?)\]}}]|$|\n))"
+    )
+    space_between_re = re.compile(rf"[ \t]+{s_esc}(?=[ \t])")
+    space_before_punct_re = re.compile(rf"[ \t]+{s_esc}(?=[.,;:!?)\]}}]|$|\n)")
+    space_after_open_re = re.compile(rf"(?<=[(\[{{])[ \t]*{s_esc}[ \t]+")
+
+    cleaned = _unwrap_empty_single_backtick_spans(text, sentinel)
+    # 연쇄 범위(`A~S~S`, `` `S~S` ``)까지 완전히 수렴시킨다.
+    for _ in range(4):
+        prev = cleaned
+        cleaned = left_range_re.sub(r"\1", cleaned)
+        cleaned = right_range_re.sub("", cleaned)
+        cleaned = _unwrap_empty_single_backtick_spans(cleaned, sentinel)
+        if cleaned == prev:
+            break
+
+    cleaned = empty_paren_re.sub(sentinel, cleaned)
+    cleaned = trailing_comma_re.sub(r"\1", cleaned)
+    cleaned = space_between_re.sub("", cleaned)
+    cleaned = space_before_punct_re.sub("", cleaned)
+    cleaned = space_after_open_re.sub("", cleaned)
+    return cleaned.replace(sentinel, "")
+
+
+def _is_text_post_source(source: str) -> bool:
+    """`[본문]`·`[수집 상태]`·`[OCR 텍스트]` 등 text_post 조립 블록이 있고 `[전사]` 블록이 없으면 True."""
+    lines = source.splitlines()
+    if not _assembled_block_headers(lines):
+        return False
+    return not any(ln.strip() == "[전사]" for ln in lines)
+
+
+def normalize_timestamps(
+    note: str, *, normalize_bare: bool = True
+) -> tuple[str, list[Finding]]:
+    """노트 안의 `[t=...]` 및(옵션) bare `[HH:MM:SS]`/`[MM:SS]` 토큰을 `[t=HH:MM:SS]`로 재작성한다.
 
     불확실 마커(`xx` 포함, 예: `[t=01:55:xx? ...]`)는 그대로 두고
     kind="uncertain_ts" finding만 남긴다(값을 지어내지 않는다).
@@ -260,10 +640,17 @@ def normalize_timestamps(note: str) -> tuple[str, list[Finding]]:
     `[t=HH:MM:SS, t=HH:MM:SS]`로 쓴다. 읽을 수 없는 값(`02:22:0`처럼 잘린 값)은
     추정해 채우지 않고 지운다 — kind="ts_unparseable_removed"(round-33-H1 재개 2:
     그대로 두었더니 깨진 표기가 노트에 남았다).
+
+    round-46 `P2-1`: `normalize_bare=True`이면 코드 펜스·마크다운 링크·위키링크 밖의
+    bare `[HH:MM:SS]`/`[MM:SS]` 타임스탬프도 `[t=HH:MM:SS]`로 정규화하여 후속
+    `verify_timestamps`가 동일 기준으로 검증·제거할 수 있게 한다.
     """
     findings: list[Finding] = []
+    fenced_spans = _fenced_code_spans(note)
 
     def _replace(match: re.Match[str]) -> str:
+        if _span_overlaps_any(match.start(), match.end(), fenced_spans):
+            return match.group(0)
         original = match.group(0)
         body = match["body"]
 
@@ -294,6 +681,35 @@ def normalize_timestamps(note: str) -> tuple[str, list[Finding]]:
         return canonical
 
     normalized = _NOTE_TS_TOKEN_RE.sub(_replace, note)
+
+    if normalize_bare:
+        fenced_after = _fenced_code_spans(normalized)
+        link_spans = _markdown_link_spans(normalized, fenced_after)
+
+        def _replace_bare(match: re.Match[str]) -> str:
+            start, end = match.start(), match.end()
+            if _span_overlaps_any(start, end, fenced_after):
+                return match.group(0)
+            if _span_overlaps_any(start, end, link_spans):
+                return match.group(0)
+            if end < len(normalized) and normalized[end] in ("(", "["):
+                return match.group(0)
+            parsed = _classify_bare_ts_body(match["body"])
+            if parsed is None:
+                return match.group(0)
+            h, m, s = parsed
+            canonical = f"[t={h:02d}:{m:02d}:{s:02d}]"
+            findings.append(
+                Finding(
+                    kind="ts_normalized",
+                    detail=f"{match.group(0)} -> {canonical}",
+                    context="bare_ts",
+                )
+            )
+            return canonical
+
+        normalized = _BARE_TS_TOKEN_RE.sub(_replace_bare, normalized)
+
     return normalized, findings
 
 
@@ -309,13 +725,15 @@ def verify_timestamps(
     """정규화된 `[t=HH:MM:SS]` 각각이 전사에 실존하는지 대조한다.
 
     ±tolerance_s 이내에 전사 인스턴트가 하나도 없으면 해당 표기를 노트에서
-    제거하고(kind="ts_removed") 주변 40자 문맥을 기록한다. 값을 지어내지
-    않고 그저 제거만 한다는 점이 게이트 (b)의 계약이다. 불확실 마커
-    (`normalize_timestamps`가 이미 uncertain_ts로 남긴 것)는 이 단계에서
-    건드리지 않는다 — `_CANONICAL_TOKEN_RE`가 canonical 형식만 매치하므로
-    자동으로 skip된다.
+    제거하고(kind="ts_removed") 주변 40자 문맥을 기록한다. 제거된 표기 주변에
+    남는 빈 백틱(`` `` ``)·고아 범위 연결 기호(`~`/`-`)·빈 괄호(`()`)도 함께
+    정리한다. 코드 펜스 내부와 불확실 마커(`normalize_timestamps`가 이미
+    uncertain_ts로 남긴 것)는 건드리지 않는다.
     """
     findings: list[Finding] = []
+    fenced_spans = _fenced_code_spans(note)
+    sentinel = _pick_ts_removal_sentinel(note)
+    removed_any = False
 
     if not transcript_seconds:
         # 대조할 전사 시각이 아예 없으면 모든 canonical 표기가 미실존 —
@@ -328,6 +746,9 @@ def verify_timestamps(
         return any(abs(seconds - ts) <= tolerance_s for ts in transcript_seconds)
 
     def _replace(match: re.Match[str]) -> str:
+        nonlocal removed_any
+        if _span_overlaps_any(match.start(), match.end(), fenced_spans):
+            return match.group(0)
         h, m, s = int(match["h"]), int(match["m"]), int(match["s"])
         seconds = _seconds_from_groups(h, m, s)
         if _tolerant_match(seconds):
@@ -337,9 +758,12 @@ def verify_timestamps(
         findings.append(
             Finding(kind="ts_removed", detail=match.group(0), context=context)
         )
-        return ""
+        removed_any = True
+        return sentinel
 
     verified_note = _CANONICAL_TOKEN_RE.sub(_replace, note)
+    if removed_any:
+        verified_note = _cleanup_removed_ts_artifacts(verified_note, sentinel)
     return verified_note, findings
 
 
@@ -559,6 +983,8 @@ GATE_FINDING_TIER: dict[str, str] = {
     "core_artifact": "retry",
     "source_url": "retry",
     "source_enumeration": "retry",
+    "ocr_ui_dump": "retry",
+    "post_repair_residual": "retry",
     "uncertain_ts": "flag",
     "ts_unparseable_removed": "flag",
     "ts_normalized": "flag",
@@ -874,29 +1300,91 @@ def check_inflation_ratio(
     return None
 
 
+def _closed_code_fence_spans(source: str) -> list[tuple[int, int, str]]:
+    """닫힌 코드펜스(``` 또는 ~~~)의 `(start, end, inner_text)` 목록을 반환한다."""
+    spans: list[tuple[int, int, str]] = []
+    offset = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    block_start = 0
+    inner_start = 0
+    for line in source.splitlines(keepends=True):
+        m = _OPEN_FENCE_RE.match(line.rstrip("\r\n"))
+        if m is not None:
+            tok = m.group("fence")
+            info = m.group("info")
+            if not in_fence:
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+                block_start = offset
+                inner_start = offset + len(line)
+            elif tok[0] == fence_char and len(tok) >= fence_len and not info.strip():
+                spans.append((block_start, offset + len(line), source[inner_start:offset]))
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+        offset += len(line)
+    return spans
+
+
 def _literal_artifact_blocks(source: str) -> list[str]:
-    """수집된 원문 중 요약 대신 실물 보존이 필요한 지시문 블록을 찾는다.
+    """수집된 원문 중 요약 대신 실물 보존이 필요한 핵심 자료 블록을 찾는다.
 
-    단순히 "prompt"라는 단어가 있다고 발동하지 않는다. 실제 지시문 형태의
-    충분히 긴 본문이 있을 때만 반환한다. 이 경계가 없으면 프롬프트를 소개만 한
-    짧은 게시물에도 원문 전문을 요구하는 거짓 실패가 생긴다.
+    rule-fix §3-2: `_LITERAL_ARTIFACT_START_RE` 단독 매칭은 GitHub 메뉴·일반 산문
+    오탐을 유발하므로 폐기했다. 닫힌 코드펜스 내부 또는 줄머리 명시적
+    `prompt:`/`프롬프트:` 라벨 직후 블록(최소 `_LITERAL_ARTIFACT_MIN_CHARS`자)만
+    핵심 자료(`core_artifact`)로 인정한다.
     """
-    if not _LITERAL_ARTIFACT_CUE_RE.search(source):
-        return []
+    candidates: list[tuple[int, int, str]] = []
+    fence_spans = _closed_code_fence_spans(source)
+    occupied: list[tuple[int, int]] = []
 
+    for start, end, inner in fence_spans:
+        occupied.append((start, end))
+        cleaned = inner.strip()
+        if len(cleaned) >= _LITERAL_ARTIFACT_MIN_CHARS:
+            candidates.append((start, end, cleaned))
+
+    for match in _LITERAL_ARTIFACT_LABEL_RE.finditer(source):
+        label_pos = match.start()
+        if any(f_start <= label_pos < f_end for f_start, f_end in occupied):
+            continue
+        content_start = match.end()
+        tail_raw = source[content_start:]
+        # 라벨 직후가 바로 코드펜스라면 이미 위 코드펜스 루프가 처리했거나 미닫힌 펜스다.
+        if re.match(r"^\s*(?:`{3,}|~{3,})", tail_raw):
+            continue
+        leading_ws = len(tail_raw) - len(tail_raw.lstrip())
+        tail_body = tail_raw[leading_ws:]
+        end_offset = min(len(tail_body), 1600)
+        for boundary_re in (_LITERAL_ARTIFACT_STOP_RE, _LITERAL_ARTIFACT_BOUNDARY_RE):
+            stop = boundary_re.search(tail_body)
+            if stop is not None and stop.start() < end_offset:
+                end_offset = stop.start()
+        # 프롬프트 내부 하위 라벨(`역할:`, `출력 형식:` 등) 절단을 막기 위해 최소 길이 이후에만 경계로 본다.
+        stop_label = _LITERAL_ARTIFACT_TRAILING_LABEL_RE.search(
+            tail_body, pos=min(_LITERAL_ARTIFACT_MIN_CHARS, len(tail_body))
+        )
+        if stop_label is not None and stop_label.start() < end_offset:
+            end_offset = stop_label.start()
+        cleaned = tail_body[:end_offset].strip()
+        if len(cleaned) < _LITERAL_ARTIFACT_MIN_CHARS:
+            continue
+        block_end = content_start + leading_ws + end_offset
+        if any(c_start <= label_pos < c_end for c_start, c_end, _ in candidates):
+            continue
+        candidates.append((label_pos, block_end, cleaned))
+
+    candidates.sort(key=lambda item: item[0])
     artifacts: list[str] = []
-    for match in _LITERAL_ARTIFACT_START_RE.finditer(source):
-        tail = source[match.start():]
-        stop = _LITERAL_ARTIFACT_STOP_RE.search(tail)
-        if stop is not None:
-            tail = tail[:stop.start()]
-        # 다음 소스 블록·메타데이터로 흘러가 한 자료가 과도하게 커지는 것을 막는다.
-        tail = tail[:1600].strip()
-        if len(tail) < _LITERAL_ARTIFACT_MIN_CHARS:
+    last_end = -1
+    for start, end, text in candidates:
+        if start < last_end:
             continue
-        if artifacts and match.start() < source.find(artifacts[-1]) + len(artifacts[-1]):
-            continue
-        artifacts.append(tail)
+        artifacts.append(text)
+        last_end = end
     return artifacts
 
 
@@ -1025,28 +1513,73 @@ def _explanation_below(section_body: str, line_end: int) -> str:
     return " ".join(collected)
 
 
+def _find_bare_filenames_in_url_sections(note: str) -> list[tuple[str, str]]:
+    """링크 전용 `## ` 섹션에 URL 대신 bare filename(예: `eslint.config.js`)이 들어갔는지 찾는다."""
+    flagged: list[tuple[str, str]] = []
+    for section in _LINK_ONLY_SECTION_RE.finditer(note):
+        next_h2 = re.search(r"(?m)^##\s+", note[section.end():])
+        end = section.end() + next_h2.start() if next_h2 is not None else len(note)
+        body = note[section.end():end]
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        for line in body.splitlines():
+            m_fence = _OPEN_FENCE_RE.match(line)
+            if m_fence is not None:
+                tok = m_fence.group("fence")
+                info = m_fence.group("info")
+                if not in_fence:
+                    in_fence = True
+                    fence_char = tok[0]
+                    fence_len = len(tok)
+                elif tok[0] == fence_char and len(tok) >= fence_len and not info.strip():
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                continue
+            if in_fence:
+                continue
+            stripped = line.strip()
+            if not stripped or _SOURCE_URL_RE.search(stripped):
+                continue
+            m_file = _BARE_FILENAME_ENTRY_RE.match(stripped)
+            if m_file is not None:
+                flagged.append((m_file.group("name"), stripped[:180]))
+    return flagged
+
+
 def check_source_urls(source: str, note: str) -> tuple[list[Finding], str]:
-    """원문 URL과 그 URL의 원문 근거 설명이 노트에 남았는지 확인한다."""
+    """원문 URL과 그 URL의 원문 근거 설명이 노트에 남았는지, 링크 절에 bare filename이 없는지 확인한다."""
+    findings: list[Finding] = []
+    for bad_name, excerpt in _find_bare_filenames_in_url_sections(note):
+        findings.append(
+            Finding(
+                kind="source_url",
+                detail=f"링크 절에 URL이 아닌 파일명({bad_name})이 포함되었습니다",
+                context=excerpt,
+            )
+        )
+
     urls = _source_urls(source)
     if not urls:
-        return [], "0/0"
+        return findings, "0/0"
 
     sections = _url_section_bodies(note)
     if not sections:
-        return [
+        findings.append(
             Finding(
                 kind="source_url",
                 detail=f"원문 URL {len(urls)}개를 설명과 함께 남긴 링크 섹션이 없습니다",
                 context=urls[0],
             )
-        ], f"0/{len(urls)}"
+        )
+        return findings, f"0/{len(urls)}"
 
     # 제목만 보고 첫 매칭을 고르면 "## 복사용 핵심 자료"처럼 URL이 없는 섹션이
     # 진짜 "## 링크와 원문 설명"보다 앞에 있을 때 0/N이 된다(2026-09-04 실측:
     # NIM Gemma 노트가 링크 섹션을 갖고도 0/3으로 떨어졌고, 재수리 2회를 돌고도
     # 같은 지적이 반복돼 예산만 소모했다). 후보 전부에서 URL을 찾는다.
     section_body = "\n".join(sections)
-    findings: list[Finding] = []
     covered = 0
     for url in urls:
         position, matched_url = _matching_url_position(section_body, url)
@@ -1081,6 +1614,137 @@ def check_source_urls(source: str, note: str) -> tuple[list[Finding], str]:
             continue
         covered += 1
     return findings, f"{covered}/{len(urls)}"
+
+
+def _h2_sections_outside_fences(note: str) -> list[tuple[str, str]]:
+    """닫힌 코드펜스 밖의 `## ` 헤딩마다 (제목, 다음 헤딩 전까지의 본문) 쌍을 반환한다."""
+    fenced_spans = _fenced_code_spans(note)
+    sections: list[tuple[str, str]] = []
+    cur_title: str | None = None
+    cur_lines: list[str] = []
+    offset = 0
+    for line in note.splitlines(keepends=True):
+        line_len = len(line)
+        in_fence = _span_overlaps_any(offset, offset + line_len, fenced_spans)
+        offset += line_len
+        if not in_fence:
+            m_h2 = _H2_LINE_RE.match(line.rstrip("\r\n"))
+            if m_h2 is not None:
+                if cur_title is not None:
+                    sections.append((cur_title, "".join(cur_lines)))
+                cur_title = m_h2.group("title").strip()
+                cur_lines = []
+                continue
+        if cur_title is not None:
+            cur_lines.append(line)
+    if cur_title is not None:
+        sections.append((cur_title, "".join(cur_lines)))
+    return sections
+
+
+def _is_ui_chrome_line(text: str) -> bool:
+    """단일 짧은 항목 또는 구분자(`·`, `|`, `>`, `/`)로 이어진 버튼·메뉴 줄인지 판별한다."""
+    cleaned = text.strip(" `*_[]()\"'「」『』")
+    if not cleaned:
+        return False
+    if _UI_CHROME_TOKEN_RE.fullmatch(cleaned):
+        return True
+    parts = [p.strip(" `*_[]()\"'「」『』") for p in _UI_ROW_SEP_RE.split(cleaned) if p.strip()]
+    if len(parts) >= 2:
+        matched = sum(1 for p in parts if _UI_CHROME_TOKEN_RE.fullmatch(p))
+        if matched >= 2 and matched / len(parts) >= 0.5:
+            return True
+    return False
+
+
+def check_ocr_ui_dump_sections(note: str) -> list[Finding]:
+    """화면 캡처 버튼·메뉴·탭 글자를 그대로 옮긴 UI 덤프 절을 적발한다.
+
+    복사용 프롬프트·템플릿·코드·명령어 섹션은 건드리지 않으며,
+    스스로 덤프임을 밝힌 제목 외에는 본문에 화면 글자(chrome_hits)가 실제로 몰려 있을 때만 적발한다.
+    """
+    findings: list[Finding] = []
+    for title, body in _h2_sections_outside_fences(note):
+        # 복사용 실물(프롬프트·템플릿·코드·명령어) 섹션은 OCR 출처여도 보존 대상이다.
+        if _COPYABLE_ARTIFACT_SECTION_RE.search(title):
+            continue
+
+        # 스스로 덤프라고 밝힌 제목만 본문과 무관하게 적발한다.
+        if _EXPLICIT_OCR_UI_DUMP_HEADING_RE.search(title):
+            findings.append(
+                Finding(
+                    kind="ocr_ui_dump",
+                    detail=(
+                        f"화면 캡처 UI 덤프 절('## {title}')이 포함되어 있습니다 — "
+                        "이 절을 제거하고, 복사해 쓸 실제 프롬프트·명령어가 있으면 "
+                        "'## 원문 프롬프트/템플릿' 또는 '## 원문 명령어/코드'로 옮기며 "
+                        "본문 이해에 필요한 핵심 문구만 도구 설명 1줄로 녹이십시오."
+                    ),
+                    context=title,
+                )
+            )
+            continue
+
+        if _QUOTED_REF_SECTION_RE.search(title):
+            continue
+        # 닫힌 코드펜스나 명시적 prompt:/프롬프트: 블록이 있는 절은 복사용 자료로 보고 통과시킨다.
+        if _fenced_code_spans(body):
+            continue
+        if _LITERAL_ARTIFACT_LABEL_RE.search(body):
+            continue
+
+        items: list[str] = []
+        has_url_or_cmd = False
+        for raw_line in body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            item = _LIST_PREFIX_RE.sub("", stripped).strip()
+            if not item:
+                continue
+            if _SOURCE_URL_RE.search(item) or _CLI_COMMAND_LINE_RE.search(item):
+                has_url_or_cmd = True
+                break
+            items.append(item)
+
+        if has_url_or_cmd or not items:
+            continue
+
+        short_non_prose = [
+            item
+            for item in items
+            if (len(item) <= 36 or (len(item) <= 80 and _UI_ROW_SEP_RE.search(item)))
+            and " — " not in item
+            and not _PROSE_END_RE.search(item)
+        ]
+        chrome_hits = [item for item in short_non_prose if _is_ui_chrome_line(item)]
+        has_ui_heading = _OCR_UI_DUMP_HEADING_RE.search(title) is not None
+        if has_ui_heading:
+            is_dump = (
+                len(items) >= 2
+                and len(chrome_hits) >= 2
+                and len(chrome_hits) / len(items) >= 0.5
+            )
+        else:
+            is_dump = (
+                len(items) >= 4
+                and len(short_non_prose) / len(items) >= 0.75
+                and len(chrome_hits) >= 2
+                and len(chrome_hits) / len(items) >= 0.35
+            )
+        if is_dump:
+            findings.append(
+                Finding(
+                    kind="ocr_ui_dump",
+                    detail=(
+                        f"버튼·메뉴 UI 덤프로 보이는 절('## {title}')이 포함되어 있습니다"
+                        f"(UI 문구 {len(chrome_hits)}/{len(items)}줄) — "
+                        "이 절을 제거하고, 본문 이해에 필요한 핵심 문구만 도구 설명 1줄로 녹이십시오."
+                    ),
+                    context=(title if has_ui_heading else ", ".join(chrome_hits[:5])[:180]),
+                )
+            )
+    return findings
 
 
 def check_source_enumeration(source: str, note: str) -> tuple[list[Finding], str]:
@@ -1138,6 +1802,8 @@ def run_gates(
     enforce_topic_sections: bool = True,
     structure_profile: str = "legacy",
     timeline_source: str | None = None,
+    primary_source_text: str | None = None,
+    enumeration_source_text: str | None = None,
 ) -> GateResult:
     """게이트 (a)~(d)를 순서대로 실행하고 정규화+정제된 노트와 findings를 묶는다.
 
@@ -1164,17 +1830,30 @@ def run_gates(
     """
     findings: list[Finding] = []
 
-    normalized_note, normalize_findings = normalize_timestamps(note)
+    is_text_post_without_timeline = timeline_source is None and _is_text_post_source(transcript)
+    transcript_seconds = (
+        []
+        if is_text_post_without_timeline
+        else parse_transcript_timestamps(
+            transcript if timeline_source is None else timeline_source
+        )
+    )
+    normalized_note, normalize_findings = normalize_timestamps(
+        note, normalize_bare=bool(transcript_seconds)
+    )
     findings.extend(normalize_findings)
 
-    transcript_seconds = parse_transcript_timestamps(
-        transcript if timeline_source is None else timeline_source
-    )
+    normalized_fences = _fenced_code_spans(normalized_note)
+    canonical_outside_fences = [
+        m
+        for m in _CANONICAL_TOKEN_RE.finditer(normalized_note)
+        if not _span_overlaps_any(m.start(), m.end(), normalized_fences)
+    ]
     # "전사에서 타임스탬프를 하나도 못 찾음"(파싱 실패/무타임스탬프 전사)과
     # "노트 타임스탬프가 전부 틀림"은 후속 조치가 다르다 — 전자를 구분 가능하게
     # meta에 전사 측 개수를 기록하고, 노트에 [t=]가 있는데 전사 측이 0이면
     # 별도 finding으로 표면화한다(G5 silent-failure P2).
-    if not transcript_seconds and _CANONICAL_TOKEN_RE.search(normalized_note):
+    if not transcript_seconds and canonical_outside_fences:
         findings.append(
             Finding(
                 kind="transcript_no_timestamps",
@@ -1186,13 +1865,25 @@ def run_gates(
     verified_note, verify_findings = verify_timestamps(normalized_note, transcript_seconds)
     findings.extend(verify_findings)
 
+    primary_transcript = (
+        primary_source_text
+        if primary_source_text is not None
+        else strip_quoted_source_blocks(transcript)
+    )
+    if timeline_source is not None:
+        primary_timeline = strip_quoted_source_blocks(timeline_source)
+        timeline_isolated = False
+    else:
+        primary_timeline = primary_transcript
+        timeline_isolated = primary_source_text is not None
+
     if structure_profile == "functional":
         if enforce_topic_sections:
             # 제목 대조가 "섹션을 만들었는가"를, 내용 대조가 "속을 채웠는가"를 잰다.
             completeness_findings = _completeness_functional(
                 verified_note, plan_topics or []
             ) + _completeness_content(
-                verified_note, plan_topic_items or [], transcript
+                verified_note, plan_topic_items or [], primary_transcript
             )
         else:
             completeness_findings = []
@@ -1209,19 +1900,31 @@ def run_gates(
     findings.extend(structure_findings)
 
     literal_artifact_findings, literal_artifacts_meta = check_literal_artifacts(
-        transcript, verified_note
+        primary_transcript, verified_note
     )
-    source_url_findings, source_urls_meta = check_source_urls(transcript, verified_note)
+    source_url_findings, source_urls_meta = check_source_urls(primary_transcript, verified_note)
+    enumeration_source = (
+        enumeration_source_text
+        if enumeration_source_text is not None
+        else strip_supplementary_ocr_blocks(
+            primary_timeline, primary_already_isolated=timeline_isolated
+        )
+    )
     source_enumeration_findings, source_enumeration_meta = check_source_enumeration(
-        transcript if timeline_source is None else timeline_source, verified_note
+        enumeration_source, verified_note
     )
+    ocr_ui_dump_findings = check_ocr_ui_dump_sections(verified_note)
     findings.extend(literal_artifact_findings)
     findings.extend(source_url_findings)
     findings.extend(source_enumeration_findings)
+    findings.extend(ocr_ui_dump_findings)
 
     ts_normalized_count = sum(1 for f in normalize_findings if f.kind == "ts_normalized")
+    ts_bare_normalized_count = sum(
+        1 for f in normalize_findings if f.kind == "ts_normalized" and f.context == "bare_ts"
+    )
     ts_removed_count = sum(1 for f in verify_findings if f.kind == "ts_removed")
-    ts_total = len(_CANONICAL_TOKEN_RE.findall(normalized_note))
+    ts_total = len(canonical_outside_fences)
     ts_verified = ts_total - ts_removed_count
 
     if plan_topic_count is None:
@@ -1240,6 +1943,7 @@ def run_gates(
         "ts_verified": ts_verified,
         "ts_removed": ts_removed_count,
         "ts_normalized": ts_normalized_count,
+        "ts_bare_normalized": ts_bare_normalized_count,
         "transcript_ts_count": len(transcript_seconds),
         "completeness": completeness_meta,
         "structure_ok": len(structure_findings) == 0,

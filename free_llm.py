@@ -454,6 +454,64 @@ def _parse_subscription_output(raw: str, *, vendor: str) -> tuple[str, str | Non
     raise ProviderCallError(f"구독형 디스패처 출력을 해석할 수 없다(vendor={vendor})", failure_actor="vendor")
 
 
+def _read_portable_receipt(receipt_path: Path) -> dict | None:
+    """임시 `SECOND_OPINION_PORTABLE_RECEIPT` JSONL에서 마지막 영수증 레코드를 읽는다."""
+    if not receipt_path.is_file():
+        return None
+    try:
+        raw_lines = receipt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(raw_lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _extract_usage_from_portable_receipt(receipt: dict | None) -> dict | None:
+    """`portable-receipt`의 `vendorUsage`를 NoteFactory 표준 usage 형식으로 정규화한다."""
+    if not isinstance(receipt, dict):
+        return None
+    vu = receipt.get("vendorUsage")
+    if not isinstance(vu, dict):
+        return None
+    in_parts = [
+        int(v)
+        for v in (
+            vu.get("inputTokens"),
+            vu.get("cacheCreationInputTokens"),
+            vu.get("cacheReadInputTokens"),
+        )
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    prompt_tokens = sum(in_parts) if in_parts else None
+    out = vu.get("outputTokens")
+    completion_tokens = (
+        int(out) if isinstance(out, (int, float)) and not isinstance(out, bool) else None
+    )
+    total_tokens = (
+        prompt_tokens + completion_tokens
+        if prompt_tokens is not None and completion_tokens is not None
+        else None
+    )
+    usage: dict = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "vendorUsage": dict(vu),
+    }
+    if isinstance(receipt.get("durationMs"), (int, float)) and not isinstance(receipt.get("durationMs"), bool):
+        usage["duration_ms"] = float(receipt["durationMs"])
+    return usage
+
+
 def _call_subscription_dispatcher(
     config: ProviderConfig,
     prompt: str,
@@ -486,6 +544,7 @@ def _call_subscription_dispatcher(
         brief_path = root / "brief.md"
         out_path = root / "out.txt"
         err_path = root / "err.txt"
+        receipt_path = root / "portable_receipt.jsonl"
         brief_path.write_text(
             "<system>\n" + (system_prompt or "") + "\n</system>\n\n<user>\n" + prompt + "\n</user>\n",
             encoding="utf-8",
@@ -503,8 +562,20 @@ def _call_subscription_dispatcher(
         ]
         if effort is not None and config.name in _EFFORT_CAPABLE_VENDORS:
             command += ["--effort", effort]
+        if config.name == "codex":
+            command += ["--no-host-hooks", "--no-host-docs"]
+        elif config.name == "claude":
+            command += ["--no-host-hooks", "--no-host-docs", "--no-host-mcp"]
 
-        options: dict = {"cwd": root, "text": True, "encoding": "utf-8", "errors": "replace"}
+        child_env = dict(os.environ)
+        child_env["SECOND_OPINION_PORTABLE_RECEIPT"] = str(receipt_path)
+        options: dict = {
+            "cwd": root,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": child_env,
+        }
         if os.name == "nt":
             options["creationflags"] = (
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -521,6 +592,7 @@ def _call_subscription_dispatcher(
             raise ProviderCallError(f"구독형 디스패처 타임아웃({outer_timeout:.0f}s)") from exc
 
         raw = out_path.read_text(encoding="utf-8", errors="replace") if out_path.exists() else ""
+        receipt = _read_portable_receipt(receipt_path)
         if proc.returncode != 0:
             detail = err_path.read_text(encoding="utf-8", errors="replace")[-300:] if err_path.exists() else ""
             raise ProviderCallError(
@@ -531,6 +603,7 @@ def _call_subscription_dispatcher(
 
     if not text_value.strip():
         raise ProviderCallError("구독형 디스패처가 빈 본문을 돌려줬다", failure_actor="vendor")
+    usage = _extract_usage_from_portable_receipt(receipt)
     return {
         "text": text_value,
         "provider": config.name,
@@ -540,7 +613,8 @@ def _call_subscription_dispatcher(
         "requested_model": config.model,
         "finish_reason": None,
         "truncated_suspected": False,
-        "usage": None,
+        "usage": usage,
+        "receipt": receipt,
         "attempts": None,
     }
 

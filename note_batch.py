@@ -83,15 +83,48 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from note_pipe import VaultNameError, sanitize_for_filename, sanitize_vault_note_name  # noqa: E402
+from note_pipe import (  # noqa: E402
+    EXIT_CODE_HIGH_QUALITY_QUOTA_EXHAUSTED,
+    EXIT_CODE_RECOLLECT_REQUIRED,
+    NotePipeError,
+    VaultNameError,
+    _VALID_GENERATION_MODES,
+    append_recollect_entry,
+    get_recollect_reasons,
+    is_empty_no_speech_payload,
+    sanitize_for_filename,
+    sanitize_vault_note_name,
+    select_source_kind,
+)
+from note_quota import HIGH_QUALITY_EXHAUSTED_PROMPT  # noqa: E402
+from note_run_record import (  # noqa: E402
+    RunRecordError,
+    find_verified_run_record_or_none,
+    load_and_verify_run_record,
+    rebind_run_record,
+    resolve_run_record_path,
+)
+from subscription_mode import (  # noqa: E402
+    DEFAULT_SUBSCRIPTION_CRITIC_POLICY,
+    DEFAULT_SUBSCRIPTION_MODEL,
+    DEFAULT_SUBSCRIPTION_VENDOR,
+    VALID_SUBSCRIPTION_CRITIC_POLICIES,
+    SubscriptionApprovalRequiredError,
+    SubscriptionMaxNotesExceededError,
+    SubscriptionModeError,
+    require_subscription_mode_unlocked,
+    resolve_subscription_model,
+    validate_subscription_approval,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -441,6 +474,10 @@ _OUTCOME_HARD_FAILURE = "hard_failure"
 #: round-29-H2 — 빈 no_speech 수집물의 「합성할 소스 없음」. 실패가 아니며
 #: 재배정·승격하지 않고 배치 exit code를 정하지 않는다(`_aggregate_exit_code`).
 _OUTCOME_NO_SYNTHESIS_SOURCE = "no_synthesis_source"
+#: rule-fix 추가 요구: challenge/failed 수집본은 노트를 만들지 않고 재수집 목록에 분리한다.
+_OUTCOME_RECOLLECT_REQUIRED = "recollect_required"
+#: round-42 — 고품질 일일 20회 한도 소진으로 다음 날(태평양 자정 초기화) 재개 대기.
+_OUTCOME_DEFERRED_QUOTA = "deferred_quota"
 
 
 @dataclass
@@ -544,6 +581,14 @@ def build_pipe_argv(
     provider: str | None = None,
     model: str | None = None,
     source_kind: str | None = None,
+    mode: str = "standard",
+    subscription_vendor: str | None = None,
+    subscription_model: str | None = None,
+    subscription_critic_policy: str | None = None,
+    subscription_approval_text: str | None = None,
+    subscription_approved_at: str | None = None,
+    subscription_approved_vendor: str | None = None,
+    subscription_approved_model: str | None = None,
 ) -> list[str]:
     """note_pipe.py subprocess 호출 argv를 구성한다.
 
@@ -581,6 +626,26 @@ def build_pipe_argv(
         if source_kind not in {"transcript", "text_post"}:
             raise BatchConfigError(f"유효하지 않은 source_kind: {source_kind!r}")
         argv.extend(["--source-kind", source_kind])
+    if mode and mode != "standard":
+        argv.extend(["--mode", mode])
+        if mode == "high_quality":
+            argv.append("--non-interactive")
+        elif mode == "subscription":
+            if subscription_vendor:
+                argv.extend(["--subscription-vendor", subscription_vendor])
+            if subscription_model:
+                argv.extend(["--subscription-model", subscription_model])
+            if subscription_critic_policy:
+                argv.extend(["--subscription-critic-policy", subscription_critic_policy])
+            if subscription_approval_text:
+                argv.extend(["--subscription-approval-text", subscription_approval_text])
+            if subscription_approved_at:
+                argv.extend(["--subscription-approved-at", subscription_approved_at])
+            if subscription_approved_vendor:
+                argv.extend(["--subscription-approved-vendor", subscription_approved_vendor])
+            if subscription_approved_model:
+                argv.extend(["--subscription-approved-model", subscription_approved_model])
+            argv.extend(["--subscription-max-notes", "1"])
     return argv
 
 
@@ -626,15 +691,10 @@ def parse_verified_header(note_text: str) -> bool | None:
 
 def infer_source_kind(fetch_payload: dict) -> str:
     """Infer the same effective source kind that note_pipe uses."""
-    transcript = fetch_payload.get("transcript")
-    if isinstance(transcript, str) and transcript.strip():
-        return "transcript"
-    body_text = fetch_payload.get("body_text")
-    if isinstance(body_text, str) and body_text.strip():
-        return "text_post"
-    raise BatchConfigError(
-        "fetch payload에 유효한 transcript 또는 body_text가 없어 source_kind를 정할 수 없습니다."
-    )
+    try:
+        return select_source_kind(fetch_payload)
+    except NotePipeError as exc:
+        raise BatchConfigError(str(exc)) from exc
 
 
 def resolve_item_source_kind(item: QueueItem, fetch_payload: dict) -> str:
@@ -667,6 +727,16 @@ class RunnerConfig:
     #: round-07 계약 §scope 1 — `--providers` 파싱 결과([(provider, model), ...]).
     #: None/빈 리스트면 가로분산 미사용(기존 동작 보존 — note_pipe.py 기본값 사용).
     providers: list[tuple[str, str]] | None = None
+    #: round-42 3모드 구성(기본값 "standard"는 기존 배치 동작 100% 보존).
+    mode: str = "standard"
+    subscription_vendor: str = DEFAULT_SUBSCRIPTION_VENDOR
+    subscription_model: str = DEFAULT_SUBSCRIPTION_MODEL
+    subscription_critic_policy: str = DEFAULT_SUBSCRIPTION_CRITIC_POLICY
+    subscription_approval_text: str | None = None
+    subscription_approved_at: str | None = None
+    subscription_approved_vendor: str | None = None
+    subscription_approved_model: str | None = None
+    subscription_max_notes: int | None = None
 
 
 def _pipe_out_dir_for_staging(config: RunnerConfig) -> Path:
@@ -720,6 +790,10 @@ def _vault_dest_path(name: str) -> Path:
 class VaultPromotionError(RuntimeError):
     """staged 노트를 실볼트로 승격하는 중 실패(대상 이미 존재 등, G5 P0-A P1)."""
 
+    def __init__(self, message: str, *, file_left_in_vault: bool = False) -> None:
+        super().__init__(message)
+        self.file_left_in_vault = file_left_in_vault
+
 
 def promote_to_vault(staged_note: Path, dest: Path) -> None:
     """staged 노트 파일을 실볼트 대상 경로로 **원자적 create-or-fail** 승격한다.
@@ -734,7 +808,7 @@ def promote_to_vault(staged_note: Path, dest: Path) -> None:
 
     Raises:
         VaultPromotionError: 대상이 이미 존재하거나(덮어쓰기 금지) 그 외
-            OS 오류로 승격에 실패한 경우.
+            OS 오류로 승격에 실패한 경우(`file_left_in_vault` 포함).
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     data = staged_note.read_bytes()
@@ -750,11 +824,17 @@ def promote_to_vault(staged_note: Path, dest: Path) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
     except OSError as exc:  # 쓰기 도중 실패 — 부분 파일을 남기지 않도록 정리 시도.
+        left_in_vault = False
         try:
             os.unlink(dest)
+        except FileNotFoundError:
+            left_in_vault = False
         except OSError:
-            pass
-        raise VaultPromotionError(f"실볼트 승격 중 쓰기 실패({dest}): {exc}") from exc
+            left_in_vault = dest.exists()
+        raise VaultPromotionError(
+            f"실볼트 승격 중 쓰기 실패({dest}): {exc}",
+            file_left_in_vault=left_in_vault,
+        ) from exc
 
 
 def process_item(
@@ -845,23 +925,52 @@ def process_item(
             )
 
     assert fetch_payload is not None
-    # round-29-H2 — 빈 no_speech 수집물은 infer_source_kind의 BatchConfigError
-    # (→ unexpected_exception 하드 실패)로 가지 않는다. note_pipe run()과 같은
-    # 조건이며, note_pipe를 부르지 않고 「합성할 소스 없음」 결과로 기록한다.
-    # 이 결과는 실패가 아니며 재배정·승격하지 않고 배치 exit code를 정하지
-    # 않는다(`_aggregate_exit_code`는 hard_failure·unverified만 센다).
+    # rule-fix 추가 요구: challenge/failed 수집 상태는 노트를 만들지 않고 재수집 목록으로 분리한다.
+    recollect_reasons = get_recollect_reasons(fetch_payload)
+    if recollect_reasons:
+        recollect_path = config.batch_out_dir / "recollect.jsonl"
+        append_recollect_entry(
+            recollect_path,
+            data=fetch_payload,
+            reasons=recollect_reasons,
+        )
+        now = _now_iso()
+        records.append(
+            ManifestRecord(
+                item_id=item_id,
+                url=item.url,
+                name=item.name,
+                profile=item.profile,
+                attempt=1,
+                fetch_status="recollect",
+                pipe_exit_code=None,
+                verified=None,
+                note_path=None,
+                error_kind=_OUTCOME_RECOLLECT_REQUIRED,
+                error_message=(
+                    f"수집 상태 재수집 대상({', '.join(recollect_reasons)}) — "
+                    f"노트를 만들지 않고 {recollect_path}에 추가했습니다."
+                ),
+                usage_measured=False,
+                usage_estimated=False,
+                started_at=now,
+                finished_at=now,
+                assigned_provider=assigned_provider,
+                assigned_model=assigned_model,
+                source_kind=item.source_kind,
+            )
+        )
+        return ItemResult(
+            item=item,
+            item_id=item_id,
+            outcome=_OUTCOME_RECOLLECT_REQUIRED,
+            note_path=None,
+            records=records,
+        )
+    # round-29-H2 — 단건과 동일한 판정(is_empty_no_speech_payload)을 공유해
+    # 원저자 OCR 카드뉴스·연속글이 no_speech에서 누락되지 않도록 한다.
     no_source_outcome = _OUTCOME_NO_SYNTHESIS_SOURCE
-    payload_meta = fetch_payload.get("meta")
-    payload_transcript = fetch_payload.get("transcript")
-    payload_body_text = fetch_payload.get("body_text")
-    if (
-        isinstance(payload_meta, dict)
-        and payload_meta.get("transcript_label") == "no_speech"
-        and isinstance(payload_transcript, str)
-        and not payload_transcript.strip()
-        and isinstance(payload_body_text, str)
-        and not payload_body_text.strip()
-    ):
+    if is_empty_no_speech_payload(fetch_payload):
         now = _now_iso()
         records.append(
             ManifestRecord(
@@ -923,67 +1032,61 @@ def process_item(
         provider=assigned_provider,
         model=assigned_model,
         source_kind=source_kind,
+        mode=config.mode,
+        subscription_vendor=config.subscription_vendor,
+        subscription_model=config.subscription_model,
+        subscription_critic_policy=config.subscription_critic_policy,
+        subscription_approval_text=config.subscription_approval_text,
+        subscription_approved_at=config.subscription_approved_at,
+        subscription_approved_vendor=config.subscription_approved_vendor,
+        subscription_approved_model=config.subscription_approved_model,
     )
     _pipe_fn = pipe_fn or run_note_pipe
 
     started_at = _now_iso()
+    staging_record_path = resolve_run_record_path(staging_note_path)
+    pre_note_bytes = staging_note_path.read_bytes() if staging_note_path.is_file() else None
+    pre_record_bytes = staging_record_path.read_bytes() if staging_record_path.is_file() else None
+
     pipe_result = _pipe_fn(pipe_argv)  # note_pipe.py exit 1/2는 retry 비대상(계약 §4).
 
-    note_exists = staging_note_path.exists()
-    verified: bool | None = None
-    note_text = ""
-    if note_exists:
-        note_text = staging_note_path.read_text(encoding="utf-8", errors="replace")
-        verified = parse_verified_header(note_text)
-
-    usage_measured, usage_estimated = _extract_usage_flags(note_text)
-
-    # ---- 1) staged 노트 기준 outcome 판정(실볼트 승격과 무관) ----
-    error_kind: str | None
-    error_message: str | None
-    if pipe_result.exit_code == 0:
-        outcome = _OUTCOME_VERIFIED
-        note_path_result = staging_note_path if note_exists else None
-        error_kind = None
-        error_message = None
-    elif pipe_result.exit_code == 1 and note_exists:
-        outcome = _OUTCOME_UNVERIFIED
-        note_path_result = staging_note_path
-        error_kind = "unverified"
-        error_message = "verified=False(수리 예산 소진 후에도 finding 잔존) — staging에만 격리"
-    elif pipe_result.exit_code == 1:
-        outcome = _OUTCOME_HARD_FAILURE
-        note_path_result = None
-        error_kind = "pipe_hard_failure"
-        error_message = pipe_result.stderr[-2000:] if pipe_result.stderr else "note_pipe.py exit 1(노트 미기록)"
-    else:
-        outcome = _OUTCOME_HARD_FAILURE
-        note_path_result = None
-        error_kind = "pipe_usage_error"
-        error_message = pipe_result.stderr[-2000:] if pipe_result.stderr else f"note_pipe.py exit {pipe_result.exit_code}"
+    (
+        outcome,
+        note_path_result,
+        error_kind,
+        error_message,
+        verified,
+        (usage_measured, usage_estimated),
+        verified_record,
+    ) = _classify_pipe_attempt(
+        pipe_result,
+        staging_note_path,
+        pre_note_bytes=pre_note_bytes,
+        pre_record_bytes=pre_record_bytes,
+        reassigned=False,
+    )
+    note_exists = staging_note_path.is_file()
 
     # ---- 1.5) 가로분산 재배정(round-07 계약 §scope 3 [수렴 fold A-P0-1/C-P1-1]) ----
     # 트리거는 pipe_hard_failure(exit 1 + 노트 부재)뿐이다 — unverified(exit 1 +
-    # 노트 존재)와 exit 2(usage 오류)는 provider를 바꿔도 무의미하므로 재배정
-    # 하지 않는다(round-06 "결정적 실패는 재시도하지 않는다" 유지). 항목당
-    # 최대 1회만 수행하고, fetch payload(input_json_path)를 재사용해 pipe만
-    # 재실행한다(fetch는 다시 호출하지 않음, [수렴 fold F-P1-3]).
+    # 노트 존재), invalid_run_record, exit 2(usage 오류)는 provider를 바꿔도
+    # 무의미하므로 재배정하지 않는다(round-06 "결정적 실패는 재시도하지 않는다" 유지).
+    # round-42 타 모드 자동 전환 0회 불변식: subscription·high_quality 모드에서는
+    # 1차 pipe가 exit 1 하드 실패로 끝나도 타 provider·일반품질(standard) 재배정을
+    # 절대 수행하지 않는다(standard 모드 전용).
     reassigned_provider: str | None = None
     reassigned_model: str | None = None
     initial_pipe_exit_code: int | None = None
     initial_error_message: str | None = None
     if (
-        error_kind == "pipe_hard_failure"
+        config.mode == "standard"
+        and error_kind == "pipe_hard_failure"
         and assigned_provider is not None
         and assigned_model is not None
         and providers
     ):
         next_pm = next_provider_in_cycle(providers, (assigned_provider, assigned_model))
         if next_pm is not None:
-            # round-07 G5 리뷰 [P1] 수정: 재배정이 실제로 일어나는 이 분기에서만
-            # 최초 시도의 실패 정보를 별도 필드에 보존한다 — 아래에서
-            # pipe_result/error_kind/error_message를 두 번째 시도 값으로
-            # 덮어쓰기 전에 스냅샷을 떠 둔다(계약 §scope 3 재배정 기록 요건).
             initial_pipe_exit_code = pipe_result.exit_code
             initial_error_message = error_message
             reassigned_provider, reassigned_model = next_pm
@@ -995,52 +1098,36 @@ def process_item(
                 provider=reassigned_provider,
                 model=reassigned_model,
                 source_kind=source_kind,
+                mode=config.mode,
             )
+            retry_pre_note = staging_note_path.read_bytes() if staging_note_path.is_file() else None
+            retry_pre_rec = staging_record_path.read_bytes() if staging_record_path.is_file() else None
             pipe_result = _pipe_fn(retry_pipe_argv)
 
-            note_exists = staging_note_path.exists()
-            verified = None
-            note_text = ""
-            if note_exists:
-                note_text = staging_note_path.read_text(encoding="utf-8", errors="replace")
-                verified = parse_verified_header(note_text)
-            usage_measured, usage_estimated = _extract_usage_flags(note_text)
-
-            if pipe_result.exit_code == 0:
-                outcome = _OUTCOME_VERIFIED
-                note_path_result = staging_note_path if note_exists else None
-                error_kind = None
-                error_message = None
-            elif pipe_result.exit_code == 1 and note_exists:
-                outcome = _OUTCOME_UNVERIFIED
-                note_path_result = staging_note_path
-                error_kind = "unverified"
-                error_message = "verified=False(수리 예산 소진 후에도 finding 잔존) — staging에만 격리"
-            elif pipe_result.exit_code == 1:
-                outcome = _OUTCOME_HARD_FAILURE
-                note_path_result = None
-                error_kind = "pipe_hard_failure"
-                error_message = (
-                    pipe_result.stderr[-2000:] if pipe_result.stderr else "note_pipe.py exit 1(노트 미기록, 재배정 후에도 실패)"
-                )
-            else:
-                outcome = _OUTCOME_HARD_FAILURE
-                note_path_result = None
-                error_kind = "pipe_usage_error"
-                error_message = (
-                    pipe_result.stderr[-2000:] if pipe_result.stderr else f"note_pipe.py exit {pipe_result.exit_code}(재배정 후)"
-                )
+            (
+                outcome,
+                note_path_result,
+                error_kind,
+                error_message,
+                verified,
+                (usage_measured, usage_estimated),
+                verified_record,
+            ) = _classify_pipe_attempt(
+                pipe_result,
+                staging_note_path,
+                pre_note_bytes=retry_pre_note,
+                pre_record_bytes=retry_pre_rec,
+                reassigned=True,
+            )
+            note_exists = staging_note_path.is_file()
 
     # ---- 2) 실볼트 승격(stage-then-promote) ----
-    # 승격 자격: vault 모드 + verified(또는 unverified+allow_unverified_vault).
-    # unverified+not allow는 승격 자체를 하지 않으므로 실볼트에 절대 쓰이지
-    # 않고 staging에만 남는다(계약 §4 규칙3 준수). 캡 검사는 승격 직전에
-    # 하고, 카운터는 승격 성공 시에만 증가한다(수렴 iter1 P1-4).
     vault_written_this_item = False
     promote_eligible = (
         config.vault
         and config.commit_vault
         and note_exists
+        and verified_record is not None
         and (
             outcome == _OUTCOME_VERIFIED
             or (outcome == _OUTCOME_UNVERIFIED and config.allow_unverified_vault)
@@ -1048,9 +1135,6 @@ def process_item(
     )
     if promote_eligible:
         if vault_write_count[0] >= config.max_vault_writes:
-            # 캡 도달 — 실볼트에 쓰지 않고 staging에만 남긴다(항목은 실패로
-            # 표기하지 않는다: staged 노트는 정상 산출됐고 단지 이번 배치의
-            # 실볼트 쿼터를 초과했을 뿐이다. 이후 항목은 계속 진행).
             error_kind = error_kind or "vault_write_cap_reached"
             error_message = (
                 f"--max-vault-writes({config.max_vault_writes}) 도달 — "
@@ -1060,16 +1144,44 @@ def process_item(
             dest = _vault_dest_path(name)
             try:
                 promote_to_vault(staging_note_path, dest)
+                try:
+                    rebind_run_record(
+                        staging_note_path,
+                        dest,
+                        target_explicit_vault=True,
+                        verified_source_record=verified_record,
+                    )
+                except (RunRecordError, OSError) as exc:
+                    try:
+                        os.unlink(dest)
+                    except FileNotFoundError as missing_exc:
+                        raise VaultPromotionError(
+                            f"실행 기록 재결속 실패({exc}) — 볼트 대상 파일은 이미 부재({missing_exc}): {dest}",
+                            file_left_in_vault=False,
+                        ) from exc
+                    except OSError as unlink_exc:
+                        left = dest.exists()
+                        raise VaultPromotionError(
+                            f"실행 기록 재결속 실패({exc}) 및 볼트 파일 롤백 실패({unlink_exc}): {dest}",
+                            file_left_in_vault=left,
+                        ) from exc
+                    raise VaultPromotionError(
+                        f"실행 기록 재결속 실패로 볼트 승격을 롤백했습니다({dest}): {exc}",
+                        file_left_in_vault=False,
+                    ) from exc
                 vault_write_count[0] += 1
                 vault_written_this_item = True
                 note_path_result = dest  # 최종 위치는 실볼트.
             except VaultPromotionError as exc:
-                # 승격 실패(대상 이미 존재 등) — 이 항목만 hard failure로
-                # 표기하고 다른 항목은 계속 진행한다(Antigravity P1).
                 outcome = _OUTCOME_HARD_FAILURE
                 error_kind = "vault_promotion_failed"
                 error_message = str(exc)
-                note_path_result = staging_note_path  # staged 원본은 보존.
+                if exc.file_left_in_vault:
+                    vault_write_count[0] += 1
+                    vault_written_this_item = True
+                    note_path_result = dest
+                else:
+                    note_path_result = staging_note_path  # staged 원본은 보존.
 
     finished_at = _now_iso()
     records.append(
@@ -1154,6 +1266,220 @@ def _extract_usage_flags(note_text: str) -> tuple[bool, bool]:
     return usage_measured, usage_estimated
 
 
+def extract_usage_flags_from_fields(fields: Mapping[str, Any]) -> tuple[bool, bool]:
+    """외부 실행 기록(`notefactory-run-record/v1`) `fields`에서 usage 플래그를 분리 추출한다."""
+    raw_total = fields.get("tokens_total_known")
+    try:
+        has_known_tokens = raw_total is not None and int(raw_total) > 0
+    except (TypeError, ValueError):
+        has_known_tokens = False
+
+    if "tokens_any_estimated" not in fields or fields.get("tokens_any_estimated") is None:
+        return False, has_known_tokens
+    raw_est = fields.get("tokens_any_estimated")
+    if isinstance(raw_est, bool):
+        any_estimated = raw_est
+    elif isinstance(raw_est, str) and raw_est.strip() in ("True", "False", "true", "false"):
+        any_estimated = raw_est.strip().lower() == "true"
+    else:
+        return False, has_known_tokens
+    return (has_known_tokens and not any_estimated), any_estimated
+
+
+def inspect_existing_note_artifact(note_path: Path) -> tuple[bool | None, tuple[bool, bool]]:
+    """과거 산출물 재판독 헬퍼(C10): 실행 기록이 있으면 정본으로 읽고 없을 때만 레거시 주석으로 폴백한다."""
+    rec = find_verified_run_record_or_none(note_path)
+    if rec is not None:
+        fields = rec["fields"]
+        raw_v = fields.get("verified")
+        verified = raw_v if isinstance(raw_v, bool) else None
+        return verified, extract_usage_flags_from_fields(fields)
+    if not Path(note_path).is_file():
+        return None, (False, False)
+    text = Path(note_path).read_text(encoding="utf-8", errors="replace")
+    return parse_verified_header(text), _extract_usage_flags(text)
+
+
+def _classify_pipe_attempt(
+    pipe_result: PipeInvocationResult,
+    staging_note_path: Path,
+    *,
+    pre_note_bytes: bytes | None,
+    pre_record_bytes: bytes | None,
+    reassigned: bool = False,
+) -> tuple[
+    str,
+    Path | None,
+    str | None,
+    str | None,
+    bool | None,
+    tuple[bool, bool],
+    dict[str, Any] | None,
+]:
+    """새 note_pipe 실행 결과를 외부 `.run.json` 정본만으로 판정한다(C4·C6)."""
+    note_exists = staging_note_path.is_file()
+    record_path = resolve_run_record_path(staging_note_path)
+    record_updated = record_path.is_file() and (
+        pre_record_bytes is None or record_path.read_bytes() != pre_record_bytes
+    )
+    note_updated = note_exists and (
+        pre_note_bytes is None or staging_note_path.read_bytes() != pre_note_bytes
+    )
+
+    if pipe_result.exit_code == 0:
+        try:
+            if not note_exists:
+                raise RunRecordError(f"note_pipe exit 0 without note file: {staging_note_path}")
+            if not record_updated:
+                raise RunRecordError(
+                    f"missing or stale run record for current execution: {record_path}"
+                )
+            verified_record = load_and_verify_run_record(staging_note_path)
+            raw_verified = verified_record["fields"].get("verified")
+            if not isinstance(raw_verified, bool):
+                raise RunRecordError("corrupt run record: verified field must be boolean")
+        except RunRecordError as exc:
+            return (
+                _OUTCOME_HARD_FAILURE,
+                staging_note_path if note_exists else None,
+                "invalid_run_record",
+                str(exc),
+                None,
+                (False, False),
+                None,
+            )
+        usage_flags = extract_usage_flags_from_fields(verified_record["fields"])
+        if raw_verified is True:
+            return (
+                _OUTCOME_VERIFIED,
+                staging_note_path,
+                None,
+                None,
+                True,
+                usage_flags,
+                verified_record,
+            )
+        return (
+            _OUTCOME_UNVERIFIED,
+            staging_note_path,
+            "unverified",
+            "verified=False(수리 예산 소진 후에도 finding 잔존) — staging에만 격리",
+            False,
+            usage_flags,
+            verified_record,
+        )
+
+    if pipe_result.exit_code == 1:
+        if note_updated or record_updated:
+            try:
+                if not record_updated:
+                    raise RunRecordError(
+                        f"missing or stale run record for exit 1 note: {record_path}"
+                    )
+                verified_record = load_and_verify_run_record(staging_note_path)
+                raw_verified = verified_record["fields"].get("verified")
+                if not isinstance(raw_verified, bool):
+                    raise RunRecordError("corrupt run record: verified field must be boolean")
+            except RunRecordError as exc:
+                return (
+                    _OUTCOME_HARD_FAILURE,
+                    staging_note_path if note_exists else None,
+                    "invalid_run_record",
+                    str(exc),
+                    None,
+                    (False, False),
+                    None,
+                )
+            usage_flags = extract_usage_flags_from_fields(verified_record["fields"])
+            diagnostics = verified_record.get("diagnostics")
+            blocking_failure = (
+                diagnostics.get("blocking_failure") if isinstance(diagnostics, Mapping) else None
+            )
+            if isinstance(blocking_failure, Mapping) or raw_verified is True:
+                blocking_kind = (
+                    str(blocking_failure.get("kind") or "blocked_unverified")
+                    if isinstance(blocking_failure, Mapping)
+                    else "blocked_unverified"
+                )
+                blocking_detail = (
+                    str(blocking_failure.get("detail") or pipe_result.stderr[-500:] or blocking_kind)
+                    if isinstance(blocking_failure, Mapping)
+                    else "note_pipe exit 1과 모순되는 verified=True 기록 — 게시 차단"
+                )
+                return (
+                    _OUTCOME_HARD_FAILURE,
+                    staging_note_path,
+                    blocking_kind,
+                    blocking_detail,
+                    False if isinstance(blocking_failure, Mapping) else raw_verified,
+                    usage_flags,
+                    None,
+                )
+            return (
+                _OUTCOME_UNVERIFIED,
+                staging_note_path,
+                "unverified",
+                "verified=False(수리 예산 소진 후에도 finding 잔존) — staging에만 격리",
+                raw_verified,
+                usage_flags,
+                verified_record,
+            )
+
+        default_msg = (
+            "note_pipe.py exit 1(노트 미기록, 재배정 후에도 실패)"
+            if reassigned
+            else "note_pipe.py exit 1(노트 미기록)"
+        )
+        err_msg = pipe_result.stderr[-2000:] if pipe_result.stderr else default_msg
+        return (
+            _OUTCOME_HARD_FAILURE,
+            None,
+            "pipe_hard_failure",
+            err_msg,
+            None,
+            (False, False),
+            None,
+        )
+
+    if pipe_result.exit_code == EXIT_CODE_HIGH_QUALITY_QUOTA_EXHAUSTED:
+        return (
+            _OUTCOME_DEFERRED_QUOTA,
+            None,
+            "deferred_quota",
+            pipe_result.stderr.strip()[-1000:] or HIGH_QUALITY_EXHAUSTED_PROMPT,
+            None,
+            (False, False),
+            None,
+        )
+
+    if pipe_result.exit_code == EXIT_CODE_RECOLLECT_REQUIRED:
+        return (
+            _OUTCOME_RECOLLECT_REQUIRED,
+            None,
+            _OUTCOME_RECOLLECT_REQUIRED,
+            pipe_result.stderr.strip()[-1000:] or "수집 상태 challenge/failed — 재수집 목록으로 분리됨",
+            None,
+            (False, False),
+            None,
+        )
+
+    suffix = "(재배정 후)" if reassigned else ""
+    err_msg = (
+        pipe_result.stderr[-2000:]
+        if pipe_result.stderr
+        else f"note_pipe.py exit {pipe_result.exit_code}{suffix}"
+    )
+    return (
+        _OUTCOME_HARD_FAILURE,
+        None,
+        "pipe_usage_error",
+        err_msg,
+        None,
+        (False, False),
+        None,
+    )
+
+
 def _now_iso() -> str:
     from datetime import datetime, timezone
 
@@ -1177,6 +1503,8 @@ def write_summary(results: list[ItemResult], path: Path) -> dict[str, object]:
     unverified_count = sum(1 for r in results if r.outcome == _OUTCOME_UNVERIFIED)
     hard_failure_count = sum(1 for r in results if r.outcome == _OUTCOME_HARD_FAILURE)
     no_synthesis_source_count = sum(1 for r in results if r.outcome == _OUTCOME_NO_SYNTHESIS_SOURCE)
+    recollect_required_count = sum(1 for r in results if r.outcome == _OUTCOME_RECOLLECT_REQUIRED)
+    deferred_quota_count = sum(1 for r in results if r.outcome == _OUTCOME_DEFERRED_QUOTA)
 
     # round-29-H2: 「합성할 소스 없음」 건수는 기존 필드의 이름·값·위치를
     # 건드리지 않도록 맨 뒤에 덧붙인다.
@@ -1191,6 +1519,10 @@ def write_summary(results: list[ItemResult], path: Path) -> dict[str, object]:
         ],
         "no_synthesis_source": no_synthesis_source_count,
     }
+    if recollect_required_count > 0:
+        summary["recollect_required"] = recollect_required_count
+    if deferred_quota_count > 0:
+        summary["deferred_quota"] = deferred_quota_count
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return summary
@@ -1234,6 +1566,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--commit-vault", action="store_true", help="실볼트에 실제로 쓴다(명시 opt-in, --vault와 함께 사용).")
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "실제 fetch/note_pipe 실행 및 실쓰기 없이 대상 파일명·source_kind·배정 모델을 미리 점검한다. "
+            f"--out 지정 시 <out>/notes/ 스테이징 파일명을, --vault 지정 시 실볼트({DEFAULT_VAULT_INBOX}) "
+            "이름 규칙과 기존재 충돌을 점검하며 --out 또는 --batch-out-log-dir에 dry_run_manifest.jsonl과 "
+            "dry_run_summary.json을 생성한다."
+        ),
+    )
+    parser.add_argument(
         "--max-vault-writes", type=int, default=DEFAULT_MAX_VAULT_WRITES, help=f"실볼트 신규 쓰기 상한(기본 {DEFAULT_MAX_VAULT_WRITES})."
     )
     parser.add_argument(
@@ -1254,6 +1596,58 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"저RPM 백업({', '.join(sorted(_LOW_RPM_WARNING_PROVIDERS))} 등)을 넣으면 "
             "배치 전체 처리 속도가 해당 RPM으로 하향 평준화된다."
         ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=_VALID_GENERATION_MODES,
+        default="standard",
+        help="배치 노트 생성 모드: standard(기본값) | high_quality | subscription(구독 — 이 버전에서는 막혀 있음).",
+    )
+    subscription_group = parser.add_argument_group(
+        "구독 모드(이 버전에서는 막혀 있음)",
+        "--mode subscription은 안내를 내고 종료 코드 1로 끝나며, 아래 옵션은 효과가 없습니다.",
+    )
+    subscription_group.add_argument(
+        "--subscription-vendor",
+        default=DEFAULT_SUBSCRIPTION_VENDOR,
+        help=f"구독 모드 배치 벤더(기본 {DEFAULT_SUBSCRIPTION_VENDOR}).",
+    )
+    subscription_group.add_argument(
+        "--subscription-model",
+        default=DEFAULT_SUBSCRIPTION_MODEL,
+        help=f"구독 모드 배치 모델(기본 {DEFAULT_SUBSCRIPTION_MODEL}).",
+    )
+    subscription_group.add_argument(
+        "--subscription-critic-policy",
+        choices=VALID_SUBSCRIPTION_CRITIC_POLICIES,
+        default=DEFAULT_SUBSCRIPTION_CRITIC_POLICY,
+        help=f"구독 모드 배치 검수 정책(기본 {DEFAULT_SUBSCRIPTION_CRITIC_POLICY}).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approval-text",
+        default=None,
+        help="구독 모드 일괄 실행 사용자 승인 발화 원문(없으면 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approved-at",
+        default=None,
+        help="구독 모드 일괄 실행 사용자 승인 시각(ISO-8601, 없으면 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approved-vendor",
+        default=None,
+        help="승인된 구독 벤더(불일치 시 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approved-model",
+        default=None,
+        help="승인된 구독 모델(불일치 시 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-max-notes",
+        type=int,
+        default=None,
+        help="구독 모드 일괄 실행 사용자 승인 최대 편 수(초과 지점에서 호출 0회 정지).",
     )
 
     return parser
@@ -1282,7 +1676,24 @@ def _load_items(args: argparse.Namespace) -> list[QueueItem]:
     return parse_queue_jsonl(Path(args.queue))
 
 
+def _is_path_inside_vault_inbox(candidate: Path) -> bool:
+    vault_resolved = DEFAULT_VAULT_INBOX.resolve()
+    cand_resolved = candidate.resolve()
+    return cand_resolved == vault_resolved or cand_resolved.is_relative_to(vault_resolved)
+
+
 def _validate_vault_args(args: argparse.Namespace, items: list[QueueItem], parser: argparse.ArgumentParser) -> None:
+    is_dry_run = bool(getattr(args, "dry_run", False))
+    if is_dry_run and args.commit_vault:
+        parser.error("--dry-run과 --commit-vault는 함께 사용할 수 없습니다.")
+    if is_dry_run or (args.vault and not args.commit_vault):
+        preview_dir_raw = getattr(args, "batch_out_log_dir", None) or (
+            getattr(args, "out", None) if is_dry_run else None
+        )
+        if preview_dir_raw and _is_path_inside_vault_inbox(Path(preview_dir_raw)):
+            parser.error(
+                f"dry-run 출력 디렉터리({preview_dir_raw})로 실볼트({DEFAULT_VAULT_INBOX}) 경로를 지정할 수 없습니다."
+            )
     if not args.vault:
         return
     if args.commit_vault:
@@ -1302,6 +1713,14 @@ def main(argv: list[str] | None = None) -> None:
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.mode == "subscription":
+        # 큐 읽기·dry-run보다 먼저 본다 — 돌지 못하는 배치의 미리보기를 내지 않는다.
+        try:
+            require_subscription_mode_unlocked()
+        except SubscriptionModeError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(1) from exc
 
     try:
         items = _load_items(args)
@@ -1326,15 +1745,13 @@ def main(argv: list[str] | None = None) -> None:
 
     _validate_vault_args(args, items, parser)
 
-    if args.vault and not args.commit_vault:
-        # dry-run/preview 모드(계약 §4) — 예상 대상 파일명만 manifest로 보여주고
-        # 실제 fetch/pipe는 수행하지 않는다(비용 없는 미리보기).
-        _run_vault_dry_run(items, args)
+    if args.dry_run or (args.vault and not args.commit_vault):
+        # dry-run/preview 모드(계약 §4) — 예상 대상 파일명·배정·충돌 여부를 점검하고
+        # 실제 fetch/pipe 및 실볼트 쓰기는 수행하지 않는다.
+        _run_vault_dry_run(items, args, providers=providers)
         return
 
-    batch_out_dir = Path(args.batch_out_log_dir) if args.batch_out_log_dir else (
-        Path(args.out) if args.out else Path(".out") / "batch"
-    )
+    batch_out_dir = _resolve_batch_out_dir(args)
 
     config = RunnerConfig(
         out_dir=Path(args.out) if args.out else None,
@@ -1346,9 +1763,24 @@ def main(argv: list[str] | None = None) -> None:
         retry_count=args.retry,
         batch_out_dir=batch_out_dir,
         providers=providers,
+        mode=getattr(args, "mode", "standard") or "standard",
+        subscription_vendor=getattr(args, "subscription_vendor", DEFAULT_SUBSCRIPTION_VENDOR),
+        subscription_model=getattr(args, "subscription_model", DEFAULT_SUBSCRIPTION_MODEL),
+        subscription_critic_policy=getattr(
+            args, "subscription_critic_policy", DEFAULT_SUBSCRIPTION_CRITIC_POLICY
+        ),
+        subscription_approval_text=getattr(args, "subscription_approval_text", None),
+        subscription_approved_at=getattr(args, "subscription_approved_at", None),
+        subscription_approved_vendor=getattr(args, "subscription_approved_vendor", None),
+        subscription_approved_model=getattr(args, "subscription_approved_model", None),
+        subscription_max_notes=getattr(args, "subscription_max_notes", None),
     )
 
-    results = run_batch(items, config=config)
+    try:
+        results = run_batch(items, config=config)
+    except SubscriptionModeError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(1) from exc
 
     all_records = [record for result in results for record in result.records]
     write_manifest(all_records, batch_out_dir / "manifest.jsonl")
@@ -1374,14 +1806,80 @@ def run_batch(
     pipe_fn: Callable[[list[str]], PipeInvocationResult] | None = None,
 ) -> list[ItemResult]:
     """항목 리스트를 순회 실행한다(한 항목 실패가 나머지를 막지 않는다, 계약 §3)."""
+    # round-42 구독 모드 사전 승인·허용 모델 엄격 검증(미승인·차단 모델 시 호출 0회 정지)
+    subscription_max_notes: int | None = None
+    if config.mode == "subscription":
+        spec = resolve_subscription_model(config.subscription_vendor, config.subscription_model)
+        if config.subscription_max_notes is None:
+            raise SubscriptionApprovalRequiredError(
+                "구독 모드 일괄 실행은 --subscription-max-notes 승인이 필수입니다. 호출 0회로 중단합니다."
+            )
+        validate_subscription_approval(
+            spec=spec,
+            approval_text=config.subscription_approval_text,
+            approved_at=config.subscription_approved_at,
+            approved_vendor=config.subscription_approved_vendor,
+            approved_model=config.subscription_approved_model,
+            max_notes=config.subscription_max_notes,
+            requested_notes=1,
+            critic_policy=config.subscription_critic_policy,
+        )
+        subscription_max_notes = int(config.subscription_max_notes)
+
     vault_write_count = [0]
+    subscription_dispatched = 0
     results: list[ItemResult] = []
     # round-07 계약 §scope 2 [수렴 fold A-P0-2]: 입력 순서 기준 라운드로빈으로
     # 배치 시작 시 1회 결정적으로 배정한다(같은 큐+같은 --providers -> 같은 배정).
     assignment_map = assign_providers_round_robin(items, config.providers or [])
-    for item in items:
+    for idx_pos, item in enumerate(items):
         assigned = assignment_map.get(item.index)
         assigned_provider, assigned_model = assigned if assigned is not None else (None, None)
+
+        # 구독 모드 승인 최대 편 수 도달 시 초과 지점에서 모델 호출 0회로 즉시 정지
+        if (
+            config.mode == "subscription"
+            and subscription_max_notes is not None
+            and subscription_dispatched >= subscription_max_notes
+        ):
+            now = _now_iso()
+            for rem_item in items[idx_pos:]:
+                rem_id = f"{rem_item.index:04d}-{sanitize_for_filename(rem_item.name or _stable_id_from_url(rem_item.url, rem_item.index))}"
+                results.append(
+                    ItemResult(
+                        item=rem_item,
+                        item_id=rem_id,
+                        outcome=_OUTCOME_HARD_FAILURE,
+                        note_path=None,
+                        records=[
+                            ManifestRecord(
+                                item_id=rem_id,
+                                url=rem_item.url,
+                                name=rem_item.name,
+                                profile=rem_item.profile,
+                                attempt=1,
+                                fetch_status="skipped",
+                                pipe_exit_code=None,
+                                verified=None,
+                                note_path=None,
+                                error_kind="subscription_max_notes_exceeded",
+                                error_message=(
+                                    f"구독 모드 승인 최대 편 수({subscription_max_notes}편) 초과로 "
+                                    "호출 0회 정지했습니다."
+                                ),
+                                usage_measured=False,
+                                usage_estimated=False,
+                                started_at=now,
+                                finished_at=now,
+                                assigned_provider=assigned_provider,
+                                assigned_model=assigned_model,
+                                source_kind=rem_item.source_kind,
+                            )
+                        ],
+                    )
+                )
+            break
+
         try:
             result = process_item(
                 item,
@@ -1430,6 +1928,53 @@ def run_batch(
                 ],
             )
         results.append(result)
+
+        if config.mode == "subscription" and result.outcome not in {
+            _OUTCOME_NO_SYNTHESIS_SOURCE,
+            _OUTCOME_RECOLLECT_REQUIRED,
+        }:
+            if any(rec.pipe_exit_code is not None for rec in result.records):
+                subscription_dispatched += 1
+
+        # 고품질 모드 일일 20회 소진(deferred_quota) 시 일반품질로 자동 전환하지 않고 즉시 정지
+        if config.mode == "high_quality" and result.outcome == _OUTCOME_DEFERRED_QUOTA:
+            now = _now_iso()
+            for rem_item in items[idx_pos + 1 :]:
+                rem_id = f"{rem_item.index:04d}-{sanitize_for_filename(rem_item.name or _stable_id_from_url(rem_item.url, rem_item.index))}"
+                results.append(
+                    ItemResult(
+                        item=rem_item,
+                        item_id=rem_id,
+                        outcome=_OUTCOME_DEFERRED_QUOTA,
+                        note_path=None,
+                        records=[
+                            ManifestRecord(
+                                item_id=rem_id,
+                                url=rem_item.url,
+                                name=rem_item.name,
+                                profile=rem_item.profile,
+                                attempt=1,
+                                fetch_status="deferred",
+                                pipe_exit_code=None,
+                                verified=None,
+                                note_path=None,
+                                error_kind="deferred_quota",
+                                error_message=(
+                                    "고품질 일일 20회 한도 소진으로 일반품질 전환 없이 "
+                                    "deferred_quota 대기 기록 후 정지했습니다."
+                                ),
+                                usage_measured=False,
+                                usage_estimated=False,
+                                started_at=now,
+                                finished_at=now,
+                                assigned_provider=assigned_provider,
+                                assigned_model=assigned_model,
+                                source_kind=rem_item.source_kind,
+                            )
+                        ],
+                    )
+                )
+            break
     return results
 
 
@@ -1443,18 +1988,185 @@ def _aggregate_exit_code(results: list[ItemResult]) -> int:
     return 0
 
 
-def _run_vault_dry_run(items: list[QueueItem], args: argparse.Namespace) -> None:
-    """`--vault`만 있고 `--commit-vault`가 없을 때 — 실제 fetch/pipe 없이
-    대상 파일명만 미리 계산해 stdout에 출력한다(계약 §4 "dry-run/preview
-    모드에서 대상 파일명을 먼저 manifest로 확인 가능")."""
-    print("[dry-run] --commit-vault 없음 — 아래 대상 파일명만 미리보기하고 실제로 쓰지 않습니다.")
+def _resolve_batch_out_dir(args: argparse.Namespace) -> Path:
+    if getattr(args, "batch_out_log_dir", None):
+        return Path(args.batch_out_log_dir)
+    if getattr(args, "out", None):
+        return Path(args.out)
+    return Path(".out") / "batch"
+
+
+def _run_vault_dry_run(
+    items: list[QueueItem],
+    args: argparse.Namespace,
+    *,
+    providers: list[tuple[str, str]] | None = None,
+) -> dict[str, object]:
+    """`--dry-run` 또는 `--vault`(`--commit-vault` 미지정) 실행 시 실제 fetch/pipe 및
+    실볼트 쓰기 없이 대상 파일명·source_kind·배정 모델·충돌 여부를 미리 점검한다.
+
+    `--vault`가 지정되면 `DEFAULT_VAULT_INBOX` 기준 이름·충돌을 점검하고, `--out`으로만
+    `--dry-run`을 실행하면 `<out>/notes/` 스테이징 대상 파일명을 계산한다.
+    `--out`(명시 `--dry-run`과 조합 시) 또는 `--batch-out-log-dir`이 주어지면
+    실볼트 바깥 해당 디렉터리에 `dry_run_manifest.jsonl`과 `dry_run_summary.json`을 기록한다.
+    """
+    is_vault_mode = bool(getattr(args, "vault", False))
+    staging_notes_dir = (_resolve_batch_out_dir(args) / "notes") if not is_vault_mode else None
+    print("[dry-run] 실제 fetch/note_pipe 및 실볼트 쓰기 없이 대상 파일명과 충돌 여부를 미리 점검합니다.")
+    assignment_map = assign_providers_round_robin(items, providers or [])
+    seen_names: dict[str, int] = {}
+    records: list[dict[str, object]] = []
+    counts = {
+        "ready": 0,
+        "vault_conflict": 0,
+        "duplicate_name": 0,
+        "missing_name": 0,
+        "invalid_name": 0,
+    }
+    source_kind_counts: dict[str, int] = {"transcript": 0, "text_post": 0, "auto": 0}
+
     for item in items:
-        name = item.name or "(NAME 필수 — 실볼트 모드는 큐 항목에 name이 있어야 합니다)"
-        try:
-            target = DEFAULT_VAULT_INBOX / f"{sanitize_vault_note_name(item.name) if item.name else 'MISSING-NAME'}.md"
-        except VaultNameError as exc:
-            target = f"<VaultNameError: {exc}>"  # type: ignore[assignment]
-        print(f"  #{item.index:04d} url={item.url} name={name!r} -> {target}")
+        item_id = f"{item.index:04d}-{sanitize_for_filename(item.name or _stable_id_from_url(item.url, item.index))}"
+        assigned = assignment_map.get(item.index)
+        assigned_provider, assigned_model = assigned if assigned is not None else (None, None)
+        sk_key = item.source_kind if item.source_kind in ("transcript", "text_post") else "auto"
+        source_kind_counts[sk_key] = source_kind_counts.get(sk_key, 0) + 1
+
+        sanitized_name: str | None = None
+        target_path_str: str | None = None
+        vault_exists = False
+        duplicate_in_queue = False
+        error_message: str | None = None
+        issues: list[str] = []
+
+        if not is_vault_mode:
+            effective_name = item.name or _stable_id_from_url(item.url, item.index)
+            name_display = effective_name
+            sanitized_name = sanitize_for_filename(effective_name)
+            base_notes_dir = staging_notes_dir or (Path(".out") / "batch" / "notes")
+            target_path = base_notes_dir / f"{sanitized_name}.md"
+            target_path_str = str(target_path)
+            target_display = target_path_str
+            folded = sanitized_name.casefold()
+            if folded in seen_names:
+                duplicate_in_queue = True
+                issues.append("duplicate_name")
+                status = "duplicate_name"
+            else:
+                seen_names[folded] = item.index
+                status = "ready"
+        elif not item.name:
+            status = "missing_name"
+            issues.append("missing_name")
+            name_display = "(NAME 필수 — 실볼트 모드는 큐 항목에 name이 있어야 합니다)"
+            target_display = str(DEFAULT_VAULT_INBOX / "MISSING-NAME.md")
+        else:
+            name_display = item.name
+            try:
+                sanitized_name = sanitize_vault_note_name(item.name)
+            except VaultNameError as exc:
+                status = "invalid_name"
+                issues.append("invalid_name")
+                error_message = str(exc)
+                target_display = f"<VaultNameError: {exc}>"
+            else:
+                target_path = DEFAULT_VAULT_INBOX / f"{sanitized_name}.md"
+                target_path_str = str(target_path)
+                target_display = target_path_str
+                folded = sanitized_name.casefold()
+                if folded in seen_names:
+                    duplicate_in_queue = True
+                    issues.append("duplicate_name")
+                else:
+                    seen_names[folded] = item.index
+                if target_path.exists():
+                    vault_exists = True
+                    issues.append("vault_conflict")
+                if vault_exists:
+                    status = "vault_conflict"
+                elif duplicate_in_queue:
+                    status = "duplicate_name"
+                else:
+                    status = "ready"
+
+        counts[status] += 1
+        model_display = (
+            f"{assigned_provider}:{assigned_model}"
+            if assigned_provider and assigned_model
+            else "default"
+        )
+        print(
+            f"  #{item.index:04d} url={item.url} name={name_display!r} "
+            f"profile={item.profile} source_kind={sk_key} model={model_display} "
+            f"status={status} -> {target_display}"
+        )
+        records.append(
+            {
+                "index": item.index,
+                "item_id": item_id,
+                "url": item.url,
+                "name": item.name,
+                "sanitized_name": sanitized_name,
+                "target_path": target_path_str,
+                "profile": item.profile,
+                "source_kind": item.source_kind,
+                "assigned_provider": assigned_provider,
+                "assigned_model": assigned_model,
+                "status": status,
+                "issues": issues,
+                "vault_exists": vault_exists,
+                "duplicate_in_queue": duplicate_in_queue,
+                "error_message": error_message,
+            }
+        )
+
+    summary: dict[str, object] = {
+        "dry_run": True,
+        "mode": "vault" if is_vault_mode else "staging",
+        "vault_inbox": str(DEFAULT_VAULT_INBOX) if is_vault_mode else None,
+        "total": len(items),
+        **counts,
+        "source_kind_counts": source_kind_counts,
+        "items": [
+            {
+                "index": r["index"],
+                "item_id": r["item_id"],
+                "url": r["url"],
+                "name": r["name"],
+                "target_path": r["target_path"],
+                "profile": r["profile"],
+                "source_kind": r["source_kind"],
+                "assigned_provider": r["assigned_provider"],
+                "assigned_model": r["assigned_model"],
+                "status": r["status"],
+                "issues": r["issues"],
+            }
+            for r in records
+        ],
+    }
+
+    is_explicit_dry_run = bool(getattr(args, "dry_run", False))
+    preview_dir_raw = getattr(args, "batch_out_log_dir", None) or (
+        getattr(args, "out", None) if is_explicit_dry_run else None
+    )
+    if preview_dir_raw:
+        preview_dir = Path(preview_dir_raw)
+        if _is_path_inside_vault_inbox(preview_dir):
+            raise BatchConfigError(
+                f"dry-run 출력 디렉터리({preview_dir})로 실볼트({DEFAULT_VAULT_INBOX}) 경로를 지정할 수 없습니다."
+            )
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        manifest_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in records)
+        (preview_dir / "dry_run_manifest.jsonl").write_text(
+            (manifest_lines + "\n") if manifest_lines else "",
+            encoding="utf-8",
+        )
+        (preview_dir / "dry_run_summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    return summary
 
 
 def _reconfigure_utf8_streams() -> None:

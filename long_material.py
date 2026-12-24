@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -370,15 +371,25 @@ def _strip_process_disclosure(note: str) -> str:
     """
     output: list[str] = []
     in_fence = False
+    fence_char = ""
+    fence_len = 0
     for line in note.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
+        if in_fence:
+            output.append(line)
+            if _is_closing_fence_line(line, fence_char, fence_len):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        opened = _parse_opening_fence_line(line)
+        if opened is not None:
+            fence_char, fence_len, _fence_indent, _info_token = opened
+            in_fence = True
             output.append(line)
             continue
-        if in_fence or not any(term in line for term in _PROCESS_DISCLOSURE_TERMS):
-            if in_fence or not _ABSENCE_CLAIM_RE.search(line):
-                output.append(line)
-                continue
+        if not any(term in line for term in _PROCESS_DISCLOSURE_TERMS) and not _ABSENCE_CLAIM_RE.search(line):
+            output.append(line)
+            continue
         kept = [
             part
             for part in _split_sentences(line)
@@ -402,3 +413,227 @@ def _split_sentences(line: str) -> list[str]:
     if buffer.strip():
         parts.append(buffer)
     return parts
+
+
+@dataclass(frozen=True)
+class ExtractedSpan:
+    """최종 마크다운 노트에서 추출한 코드펜스 블록."""
+
+    index: int
+    info: str
+    raw_text: str
+    normalized_text: str
+    normalized_chars: int
+    sha256: str
+
+
+_OPEN_FENCE_RE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)$")
+
+
+def _parse_opening_fence_line(line: str) -> tuple[str, int, str, str] | None:
+    """여는 코드펜스 줄이면 `(char, length, indent, info)`를 반환한다."""
+    match = _OPEN_FENCE_RE.match(line)
+    if match is None:
+        return None
+    fence_token = match.group("fence")
+    info_token = match.group("info").strip()
+    if fence_token[0] == "`" and "`" in info_token:
+        return None
+    return fence_token[0], len(fence_token), match.group("indent"), info_token
+
+
+def _is_closing_fence_line(line: str, fence_char: str, fence_len: int) -> bool:
+    """같은 문자이면서 여는 펜스 이상 길이의 닫는 코드펜스 줄인지 판정한다."""
+    stripped = line.strip(" \t")
+    return len(stripped) >= fence_len and stripped == fence_char * len(stripped)
+
+
+def normalize_preserved_text(text: str) -> str:
+    """개행 종류와 줄끝 공백, 양끝 빈 줄만 정규화하고 본문 문자는 그대로 유지한다."""
+    unix = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines = [line.rstrip(" \t") for line in unix.split("\n")]
+    return "\n".join(cleaned_lines).strip("\n")
+
+
+def extract_preserved_spans(note: str) -> list[ExtractedSpan]:
+    """가변 길이 백틱·틸드 코드펜스 및 목록 들여쓰기 코드펜스를 순서대로 추출한다."""
+    lines = note.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    spans: list[ExtractedSpan] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_indent = ""
+    fence_info = ""
+    body_lines: list[str] = []
+
+    for line in lines:
+        if not in_fence:
+            opened = _parse_opening_fence_line(line)
+            if opened is None:
+                continue
+            fence_char, fence_len, fence_indent, fence_info = opened
+            in_fence = True
+            body_lines = []
+        else:
+            if _is_closing_fence_line(line, fence_char, fence_len):
+                raw_body = "\n".join(body_lines)
+                norm_body = normalize_preserved_text(raw_body)
+                spans.append(
+                    ExtractedSpan(
+                        index=len(spans),
+                        info=fence_info,
+                        raw_text=raw_body,
+                        normalized_text=norm_body,
+                        normalized_chars=len(norm_body),
+                        sha256=hashlib.sha256(norm_body.encode("utf-8")).hexdigest(),
+                    )
+                )
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                fence_indent = ""
+                fence_info = ""
+                body_lines = []
+            else:
+                if fence_indent:
+                    remove_count = 0
+                    max_remove = len(fence_indent)
+                    while remove_count < max_remove and remove_count < len(line) and line[remove_count] in " \t":
+                        remove_count += 1
+                    body_lines.append(line[remove_count:])
+                else:
+                    body_lines.append(line)
+    return spans
+
+
+def _coerce_expected_range_entry(entry: PreservedRange | Mapping[str, Any] | str, fallback_idx: int) -> tuple[str, str, str]:
+    if isinstance(entry, PreservedRange):
+        return str(entry.artifact_id), entry.label, entry.text
+    if isinstance(entry, Mapping):
+        raw_id = entry.get("id", entry.get("artifact_id", fallback_idx))
+        raw_label = entry.get("label", str(raw_id))
+        raw_text = entry.get("exact_text", entry.get("text", ""))
+        return str(raw_id), str(raw_label), str(raw_text)
+    return str(fallback_idx), f"range-{fallback_idx}", str(entry)
+
+
+def _find_partial_span_candidate(
+    exp_norm: str,
+    spans: Sequence[ExtractedSpan],
+    used_indices: set[int],
+) -> ExtractedSpan | None:
+    """전문이 일치하지 않을 때 원문 조각·sentinel만 담은 절단 코드블록 후보를 찾는다."""
+    exp_lines = [ln.strip() for ln in exp_norm.split("\n") if len(ln.strip()) >= 5]
+    exp_head = exp_norm[:24]
+    exp_tail = exp_norm[-24:]
+    best: tuple[int, ExtractedSpan] | None = None
+    for span in spans:
+        if span.index in used_indices or not span.normalized_text:
+            continue
+        obs = span.normalized_text
+        obs_lines = [ln.strip() for ln in obs.split("\n") if len(ln.strip()) >= 5]
+        hit_score = 0
+        if exp_head and exp_head in obs:
+            hit_score += 3
+        if exp_tail and exp_tail in obs:
+            hit_score += 3
+        hit_score += sum(1 for ln in obs_lines if ln in exp_norm)
+        if hit_score == 0:
+            hit_score += sum(1 for ln in exp_lines if len(ln) >= 16 and ln in obs)
+        if hit_score > 0 and (best is None or hit_score > best[0]):
+            best = (hit_score, span)
+    return best[1] if best is not None else None
+
+
+def verify_preserved_spans(
+    note: str,
+    expected_ranges: Sequence[PreservedRange | Mapping[str, Any] | str],
+) -> dict[str, Any]:
+    """노트 코드펜스들과 원문 보전 범위들의 전문·길이·SHA-256·출현 다중도를 1:1 대조한다."""
+    spans = extract_preserved_spans(note)
+    used_indices: set[int] = set()
+    items: list[dict[str, Any]] = []
+    omissions: list[str] = []
+    matched_count = 0
+
+    normalized_entries = [
+        _coerce_expected_range_entry(entry, idx)
+        for idx, entry in enumerate(expected_ranges, 1)
+    ]
+
+    # 1패스: 전문과 해시가 정확히 일치하는 코드펜스를 먼저 1:1 소비한다.
+    exact_matches: dict[int, ExtractedSpan] = {}
+    for pos, (_item_id, _label, raw_expected) in enumerate(normalized_entries):
+        exp_norm = normalize_preserved_text(raw_expected)
+        exp_sha = hashlib.sha256(exp_norm.encode("utf-8")).hexdigest()
+        for span in spans:
+            if span.index in used_indices:
+                continue
+            if span.sha256 == exp_sha and span.normalized_text == exp_norm:
+                used_indices.add(span.index)
+                exact_matches[pos] = span
+                break
+
+    # 2패스: 미일치 항목을 절단(truncated)과 누락(missing)으로 분류한다.
+    for pos, (item_id, label, raw_expected) in enumerate(normalized_entries):
+        exp_norm = normalize_preserved_text(raw_expected)
+        exp_sha = hashlib.sha256(exp_norm.encode("utf-8")).hexdigest()
+        matched_span = exact_matches.get(pos)
+        if matched_span is not None:
+            matched_count += 1
+            items.append(
+                {
+                    "id": item_id,
+                    "label": label,
+                    "status": "matched",
+                    "expected_chars": len(exp_norm),
+                    "expected_sha256": exp_sha,
+                    "observed_chars": matched_span.normalized_chars,
+                    "observed_sha256": matched_span.sha256,
+                    "span_index": matched_span.index,
+                }
+            )
+            continue
+
+        partial = _find_partial_span_candidate(exp_norm, spans, used_indices)
+        if partial is not None:
+            status = "truncated"
+            code = f"literal_block_truncated:{item_id}"
+            omissions.append(code)
+            items.append(
+                {
+                    "id": item_id,
+                    "label": label,
+                    "status": status,
+                    "expected_chars": len(exp_norm),
+                    "expected_sha256": exp_sha,
+                    "observed_chars": partial.normalized_chars,
+                    "observed_sha256": partial.sha256,
+                    "span_index": partial.index,
+                }
+            )
+        else:
+            status = "missing"
+            code = f"literal_block_missing:{item_id}"
+            omissions.append(code)
+            items.append(
+                {
+                    "id": item_id,
+                    "label": label,
+                    "status": status,
+                    "expected_chars": len(exp_norm),
+                    "expected_sha256": exp_sha,
+                    "observed_chars": 0,
+                    "observed_sha256": None,
+                    "span_index": None,
+                }
+            )
+
+    return {
+        "passed": len(omissions) == 0,
+        "expected_count": len(normalized_entries),
+        "matched_count": matched_count,
+        "extracted_span_count": len(spans),
+        "items": items,
+        "omissions": omissions,
+    }

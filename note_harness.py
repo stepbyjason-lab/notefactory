@@ -61,6 +61,7 @@ kind의 finding, 또는 critic finding이 있으면 repair 발화. `ts_normalize
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import json
 import hashlib
 import logging
@@ -70,9 +71,14 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
-from note_validate import Finding, run_gates
+from note_validate import (
+    Finding,
+    run_gates,
+    strip_quoted_source_blocks,
+    strip_supplementary_ocr_blocks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +101,16 @@ _FENCE_RE = re.compile(
 #: 제외 — 정규화는 이미 노트 본문에 반영됐고, 불확실 마커는 값을 지어낼 수
 #: 없어 repair로 고칠 수 있는 종류가 아니다.
 _REPAIR_TRIGGER_GATE_KINDS = frozenset(
-    {"ts_removed", "completeness", "structure", "core_artifact", "source_url", "source_enumeration"}
+    {
+        "ts_removed",
+        "completeness",
+        "structure",
+        "core_artifact",
+        "source_url",
+        "source_enumeration",
+        "ocr_ui_dump",
+        "post_repair_residual",
+    }
 )
 
 #: usage가 없을 때 문자수 기반 추정 비율(계약 §3 "chars/4 폴백").
@@ -109,11 +124,137 @@ _PREMIUM_SOURCE_PREFIXES = ("premium", "opus", "agent_report")
 # 즉시 제거하고 HarnessResult.meta로 옮겨 단일 선두 HTML 메타 블록 계약을 지킨다.
 _SOURCE_BLOCK_DENSITY_RE = re.compile(
     r"^\s*<!--\s*source-block-density:\s*"
-    r"body=(?P<body>D[123]|NA);\s*"
-    r"author_comments=(?P<author_comments>D[123]|NA);\s*"
-    r"ocr=(?P<ocr>D[123]|NA)\s*-->\s*",
+    r"body=(?P<body>D[123]|NA)\s*[;,]\s*"
+    r"author_comments=(?P<author_comments>D[123]|NA)\s*[;,]\s*"
+    r"ocr=(?P<ocr>D[123]|NA)"
+    r"(?:\s*[;,]\s*[a-z_]+=(?:D[123]|NA))*\s*;?\s*-->\s*",
     re.IGNORECASE,
 )
+
+# 2단 STT 정규화(rule-fix §3-3): 본문에서 확정 교정한 표기 짝을 비렌더 주석으로 받아
+# 본문에서 즉시 제거하고 HarnessResult.meta -> .run.json으로 이관한다.
+_STT_NORMALIZATIONS_COMMENT_RE = re.compile(
+    r"<!--\s*stt-normalizations:\s*(?P<payload>.*?)\s*-->",
+    re.IGNORECASE | re.DOTALL,
+)
+_STT_FENCE_LINE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)$")
+
+
+def extract_stt_normalizations(note: str) -> tuple[str, list[dict[str, str]]]:
+    """코드펜스 밖의 `<!-- stt-normalizations: [...] -->` 주석을 제거하고 표기 짝을 반환한다."""
+    out_chunks: list[str] = []
+    non_fence_buf: list[str] = []
+    fence_buf: list[str] = []
+    extracted: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    any_removed = False
+
+    def _flush_non_fence() -> None:
+        nonlocal any_removed
+        if not non_fence_buf:
+            return
+        chunk = "".join(non_fence_buf)
+        non_fence_buf.clear()
+
+        def _replace(match: re.Match[str]) -> str:
+            raw_payload = match.group("payload").strip()
+            if raw_payload:
+                try:
+                    parsed = json.loads(raw_payload)
+                except json.JSONDecodeError as exc:
+                    logger.warning("stt-normalizations 주석 JSON 파싱 실패(무시): %s", exc)
+                else:
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            if not isinstance(item, Mapping):
+                                continue
+                            raw_term = item.get("raw")
+                            norm_term = item.get("normalized")
+                            if (
+                                isinstance(raw_term, str)
+                                and raw_term.strip()
+                                and isinstance(norm_term, str)
+                                and norm_term.strip()
+                            ):
+                                key = (raw_term.strip(), norm_term.strip())
+                                if key not in seen:
+                                    seen.add(key)
+                                    entry: dict[str, str] = {
+                                        "raw": key[0],
+                                        "normalized": key[1],
+                                    }
+                                    basis = item.get("basis")
+                                    if isinstance(basis, str) and basis.strip():
+                                        entry["basis"] = basis.strip()
+                                    extracted.append(entry)
+                    else:
+                        logger.warning("stt-normalizations 주석은 JSON 배열이어야 합니다(무시).")
+            return ""
+
+        cleaned, count = _STT_NORMALIZATIONS_COMMENT_RE.subn(_replace, chunk)
+        if count > 0:
+            any_removed = True
+            # 코드펜스 바깥(주석이 제거된 non-fence 조각)에서만 과다 빈 줄을 정리한다.
+            cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        out_chunks.append(cleaned)
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in note.splitlines(keepends=True):
+        m = _STT_FENCE_LINE_RE.match(line.rstrip("\r\n"))
+        if m is not None:
+            tok = m.group("fence")
+            info = m.group("info")
+            if not in_fence:
+                _flush_non_fence()
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+                fence_buf = [line]
+                continue
+            if tok[0] == fence_char and len(tok) >= fence_len and not info.strip():
+                fence_buf.append(line)
+                out_chunks.extend(fence_buf)
+                fence_buf = []
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
+        if in_fence:
+            fence_buf.append(line)
+        else:
+            non_fence_buf.append(line)
+    # 미닫힌 펜스는 round-13 규약대로 펜스로 보지 않고 non-fence로 처리해 말미 주석 누출을 막는다.
+    if fence_buf:
+        non_fence_buf.extend(fence_buf)
+        fence_buf = []
+    _flush_non_fence()
+
+    if not any_removed:
+        return note, []
+    result_note = "".join(out_chunks)
+    result_note = result_note.rstrip() + ("\n" if note.endswith("\n") else "")
+    return result_note, extracted
+
+
+def _merge_stt_normalizations(
+    existing: Sequence[dict[str, str]],
+    incoming: Sequence[dict[str, str]],
+) -> list[dict[str, str]]:
+    merged: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in (*existing, *incoming):
+        raw_term = str(item.get("raw") or "").strip()
+        norm_term = str(item.get("normalized") or "").strip()
+        if not raw_term or not norm_term:
+            continue
+        key = (raw_term, norm_term)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(dict(item))
+    return merged
 
 _COVERAGE_TOKEN_RE = re.compile(r"[가-힣A-Za-z]+|\d+(?:[.,]\d+)*")
 
@@ -630,8 +771,12 @@ _SOURCE_BLOCK_LABELS = {
     "원저자 연속글": "author_thread",
     "원저자 댓글": "author_comments",
     "OCR 텍스트": "ocr",
+    "인용 글": "quoted",
+    "인용 글 OCR 텍스트": "quoted_ocr",
 }
-_SOURCE_LABEL_RE = re.compile(r"^\[(?P<label>본문|원저자 연속글|원저자 댓글|OCR 텍스트)\]\s*$")
+_SOURCE_LABEL_RE = re.compile(
+    r"^\[(?P<label>본문|원저자 연속글|원저자 댓글|OCR 텍스트|인용 글|인용 글 OCR 텍스트)\]\s*$"
+)
 _SOURCE_FIDELITY_EXECUTABLE_RULE_IDS = frozenset(
     {
         "SF-1-unsupported-claim",
@@ -712,7 +857,7 @@ _FIDELITY_SENTINELS = (
     "구체적 절차 미제시",
 )
 _FIDELITY_SOURCE_REFERENCE_RE = re.compile(
-    r"(?:본문|원저자\s*(?:댓글|연속글)|댓글|(?:D\d+\s*)?OCR|텍스트\s*글|원문)",
+    r"(?:본문|원저자\s*(?:댓글|연속글)|댓글|인용\s*글(?:\s*OCR(?:\s*텍스트)?)?|(?:D\d+\s*)?OCR|텍스트\s*글|원문)",
     re.IGNORECASE,
 )
 _FIDELITY_META_SCAFFOLD_FRAGMENTS = (
@@ -1167,6 +1312,877 @@ def _finding_to_dict(finding: CopyQualityFinding) -> dict[str, object]:
     }
 
 
+_VALID_FREE_CRITIC_VERDICTS = frozenset(
+    {"ungrounded", "unsupported", "fabricated", "uncertain"}
+)
+_VALID_CRITIC_LENSES = frozenset({"source_fidelity", "grammar", "humanizer"})
+
+
+def _normalize_critic_lens(raw_lens: object) -> str:
+    return str(raw_lens or "").strip().replace("-", "_").lower()
+
+
+def _is_source_fidelity_critic_finding(raw: object) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    return _normalize_critic_lens(raw.get("lens")) in {"", "source_fidelity"}
+
+
+def _validate_free_critic_findings(findings: object) -> list[dict]:
+    if not isinstance(findings, list):
+        raise ValueError("critic JSON findings는 리스트여야 합니다")
+    for item in findings:
+        if not isinstance(item, dict):
+            raise ValueError("critic finding 항목은 객체여야 합니다")
+        if not isinstance(item.get("claim"), str) or not isinstance(item.get("evidence"), str):
+            raise ValueError("critic finding에는 문자열 claim·evidence가 필요합니다")
+        raw_lens = item.get("lens")
+        if raw_lens is not None:
+            if not isinstance(raw_lens, str):
+                raise ValueError("critic finding lens는 문자열이어야 합니다")
+            normalized_lens = _normalize_critic_lens(raw_lens)
+            if normalized_lens not in _VALID_CRITIC_LENSES:
+                raise ValueError(f"허용되지 않은 critic lens입니다: {raw_lens!r}")
+        else:
+            normalized_lens = ""
+        raw_rule_id = item.get("rule_id")
+        if raw_rule_id is not None and not isinstance(raw_rule_id, str):
+            raise ValueError("critic finding rule_id는 문자열이어야 합니다")
+        verdict = item.get("verdict")
+        if not normalized_lens or normalized_lens == "source_fidelity":
+            if not isinstance(verdict, str) or verdict.lower() not in _VALID_FREE_CRITIC_VERDICTS:
+                raise ValueError(f"허용되지 않은 critic verdict입니다: {verdict!r}")
+        elif verdict is not None and (
+            not isinstance(verdict, str) or verdict.lower() not in _VALID_FREE_CRITIC_VERDICTS
+        ):
+            raise ValueError(f"허용되지 않은 critic verdict입니다: {verdict!r}")
+        # Stage 2 선택 필드(defect_type/source_quote/anchor_quote): 레거시 3필드 mock과
+        # 100% 하위호환을 유지하기 위해 키가 존재하고 None이 아닐 때만 문자열 타입만 검증한다.
+        for opt_key in ("defect_type", "source_quote", "anchor_quote"):
+            opt_val = item.get(opt_key)
+            if opt_val is not None and not isinstance(opt_val, str):
+                raise ValueError(f"critic finding {opt_key}는 문자열이어야 합니다")
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 ③ — 결정적 Python 근거 검증기 (표준 라이브러리 전용, 외부 모듈 미참조)
+# ---------------------------------------------------------------------------
+
+MIN_GROUNDING_QUOTE_COMPACT_CHARS = 6
+VALID_CRITIC_DEFECT_TYPES = frozenset(
+    {
+        "contradiction_or_distortion",
+        "overgeneralization",
+        "misattribution",
+        "pure_fabrication",
+    }
+)
+_UNGROUNDED_VERDICTS = frozenset({"ungrounded", "unsupported", "fabricated"})
+_GROUNDING_TIMESTAMP_RE = re.compile(r"\[?(?:t=)?\d{1,2}:\d{2}(?::\d{2})?\]?", re.IGNORECASE)
+_GROUNDING_NON_WORD_RE = re.compile(r"[^0-9A-Za-z가-힣]+")
+_GROUNDING_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+_COLLECTION_STATUS_META_KEYWORDS = (
+    "수집",
+    "ocr",
+    "문자 인식",
+    "댓글",
+    "전사",
+    "자막",
+    "이미지",
+    "연속글",
+    "원저자",
+    "수집 상태",
+    "상태 미보고",
+    "수집 한계",
+    "수집한계",
+    "수집 도구",
+    "수집 여부",
+    "부분 수집",
+)
+_COLLECTION_CHANNEL_GROUPS = (
+    ("ocr", "이미지", "문자 인식"),
+    ("댓글",),
+    ("전사", "자막"),
+    ("연속글", "원저자"),
+)
+_COLLECTION_STATUS_LIMIT_TERMS = (
+    "미수집",
+    "수집되지 않",
+    "수집 안",
+    "수집 못",
+    "수집되지 못",
+    "일부만",
+    "부분 수집",
+    "부분적",
+    "상태 미보고",
+    "미보고",
+    "확인 불가",
+    "확인할 수 없",
+    "포함되지 않",
+    "제공되지 않",
+    "한계",
+    "누락",
+    "실패",
+    "부재",
+    "없어",
+    "없음",
+    "미제공",
+    "미포함",
+    "제한",
+    "안 됨",
+    "안됨",
+    "none",
+    "partial",
+    "missing",
+    "failed",
+    "unavailable",
+    "not_collected",
+    "not collected",
+    "unreported",
+    "잘림",
+    "일부 수집 상태",
+    "수집하지",
+    "전사하지",
+    "내려받지 못",
+    "보고하지 않",
+    "보고되지 않",
+    "가져오지 못",
+    "건수 미확인",
+    "끄고 수집",
+    "첫 댓글만",
+    "원인 미상",
+    "구분 불가",
+    "구분하지 못",
+    "특정할 수 없",
+    "해석할 수 없",
+    "가려내지 못",
+    "분리하지 못",
+    "시도하지 않",
+    "완료되지 않",
+    "형식이 올바르지 않",
+    "결과가 오지 않",
+    "목록이 오지 않",
+    "노트에 들어 있지 않",
+    "상태를 알 수 없",
+    "여부를 알 수 없",
+    "작성자를 알 수 없",
+    "건 적음",
+    "댓글이 적음",
+    "더 있을 수 있",
+    "결손",
+)
+_COLLECTION_LINE_LIMIT_TERMS = _COLLECTION_STATUS_LIMIT_TERMS + (
+    "일부",
+    "적음",
+    "오지 않",
+    "알 수 없",
+    "올바르지 않",
+    "들어 있지 않",
+    "더 있을 수",
+    "없거나",
+)
+_COLLECTION_STATUS_UNREPORTED_CLAIM_TERMS = (
+    "보고되지 않",
+    "보고되지",
+    "상태 미보고",
+    "미보고",
+    "건수 미확인",
+    "미확인",
+    "unreported",
+)
+_COLLECTION_STATUS_COMPLETE_CLAIM_TERMS = (
+    "모두 수집",
+    "전부 수집",
+    "전량 수집",
+    "완전 수집",
+    "전체 수집",
+    "100% 수집",
+    "전부 확인",
+    "모두 확인",
+    "모두 확보",
+    "전부 확보",
+    "전부 포함",
+    "모두 포함",
+    "이상 없이 수집",
+    "수집 완료",
+    "빠짐없이 수집",
+)
+# [수집 상태] 메타 보고와 무관한 본문·한계 절 실체 진술(혜택 귀속·유료/무료·대금·수강 등)
+_COLLECTION_STATUS_SUBSTANTIVE_CLAIM_TERMS = (
+    "혜택",
+    "무료",
+    "유료",
+    "수강",
+    "대금",
+    "결제",
+    "환불",
+    "단가",
+    "요금",
+    "완주",
+    "과정",
+    "수익",
+    "매출",
+    "리워드",
+    "수수료",
+    "전용",
+)
+_COLLECTION_STATUS_BOUNDARY_TERMS = (
+    "초과",
+    "넘으면",
+    "넘어가면",
+    "이상",
+    "미만",
+    "이하",
+    "배수",
+)
+
+
+def normalize_grounding_compact(text: str) -> str:
+    """타임스탬프·공백·구두점·마크다운 강조 기호를 제거하고 소문자 연속 문자열로 정규화한다."""
+    if not text:
+        return ""
+    no_ts = _GROUNDING_TIMESTAMP_RE.sub(" ", text)
+    return _GROUNDING_NON_WORD_RE.sub("", no_ts).casefold()
+
+
+def _split_collection_status_and_body(source_text: str) -> tuple[str, str]:
+    """입력 원문 선두의 `[수집 상태]` 블록과 나머지 본문 블록을 분리한다."""
+    stripped = source_text.lstrip()
+    if not stripped.startswith("[수집 상태]"):
+        return "", source_text
+    sep = "\n\n---\n\n"
+    idx = stripped.find(sep)
+    if idx == -1:
+        return "", source_text
+    return stripped[:idx], stripped[idx + len(sep) :]
+
+
+def _has_any_term(text_lower: str, terms: tuple[str, ...]) -> bool:
+    return any(term in text_lower for term in terms)
+
+
+def _is_limit_collection_line(line_lower: str) -> bool:
+    """`[수집 상태]`의 개별 행이 수집 한계·결손을 나타내는지 판정한다(`CONFIRMED_CLEAN` 제외)."""
+    return "확인된 결손 없음" not in line_lower and _has_any_term(
+        line_lower, _COLLECTION_LINE_LIMIT_TERMS
+    )
+
+
+def _is_limit_line_for_claim(line_lower: str, claim_lower: str) -> bool:
+    """개별 `[수집 상태]` 행이 주어진 노트 `claim`의 한계 진술을 뒷받침하는지 판정한다.
+
+    `COMMENTS_ABSENT_BUT_PRESENT(_NOCOUNT)`처럼 실제 수집은 되었으나 상태 메타만
+    미보고인 행은, 노트가 상태 미보고·건수 미확인 사실을 적은 경우에만 한계 행으로 인정한다.
+    """
+    if not _is_limit_collection_line(line_lower):
+        return False
+    if "보고되지 않았으나" in line_lower and "수집됨" in line_lower:
+        return _has_any_term(claim_lower, _COLLECTION_STATUS_UNREPORTED_CLAIM_TERMS)
+    return True
+
+
+def _find_matching_collection_lines(collection_block: str, quote_compact: str) -> list[str]:
+    """`collection_block`에서 정규화 인용구와 겹치는 행들을 찾는다."""
+    matched: list[str] = []
+    if not quote_compact:
+        return matched
+    for line in collection_block.splitlines():
+        line_compact = normalize_grounding_compact(line)
+        if not line_compact:
+            continue
+        if quote_compact in line_compact or line_compact in quote_compact:
+            matched.append(line)
+    return matched
+
+
+def _is_collection_status_limit_report_fp(
+    *,
+    claim: str,
+    defect_type: str,
+    target_quote: str,
+    collection_block: str,
+) -> bool:
+    """노트가 `[수집 상태]`의 수집 한계를 사실대로 적은 진술에 대한 오탐인지 판정한다.
+
+    노트가 `[수집 상태]` 사실과 정면 모순되는 주장(예: 미수집인데 모두 수집되었다고 단정,
+    없는 수치를 지어냄, 한계가 없는 채널을 미수집이라 왜곡)을 했거나, Critic이 `[수집 상태]`의
+    비한계 정상 수집 행만 근거로 인용한 경우에는 차단하지 않고 통과시킨다.
+    """
+    if not collection_block:
+        return False
+    # 혜택·대상 오귀속(misattribution)은 [수집 상태] 메타 보고 오탐으로 기각하지 않는다.
+    if defect_type == "misattribution":
+        return False
+
+    collection_lower = collection_block.casefold()
+    collection_lines = [
+        line.casefold()
+        for line in collection_block.splitlines()
+        if line.strip()
+        and not line.strip().startswith("[수집 상태]")
+        and not line.strip().startswith("※")
+    ]
+    if not collection_lines:
+        collection_lines = [collection_lower]
+
+    claim_lower = claim.casefold()
+    # 본문·한계 절 안의 혜택/유료/무료/수강/대금 등 실체 진술은 수집 상태 오탐 차단 대상이 아니다.
+    if _has_any_term(claim_lower, _COLLECTION_STATUS_SUBSTANTIVE_CLAIM_TERMS):
+        return False
+    # 본문 인용 기반 비교 경계·배수 왜곡(초과/이상, 미만/이하 등)도 수집 상태 오탐으로 기각하지 않는다.
+    if defect_type == "contradiction_or_distortion" and _has_any_term(
+        claim_lower, _COLLECTION_STATUS_BOUNDARY_TERMS
+    ):
+        quote_compact_check = normalize_grounding_compact(target_quote)
+        if quote_compact_check and quote_compact_check not in normalize_grounding_compact(
+            collection_block
+        ):
+            return False
+    if not any(_is_limit_line_for_claim(line, claim_lower) for line in collection_lines):
+        return False
+
+    if not _has_any_term(claim_lower, _COLLECTION_STATUS_META_KEYWORDS):
+        return False
+    if not _has_any_term(claim_lower, _COLLECTION_STATUS_LIMIT_TERMS):
+        return False
+    # 전수·완료 단정 표현이 섞여 있으면 수집 상태와 모순될 가능성이 있으므로 차단하지 않는다.
+    if _has_any_term(claim_lower, _COLLECTION_STATUS_COMPLETE_CLAIM_TERMS):
+        return False
+
+    # 채널 불문(channel-agnostic) 한계 행이 없을 때, claim에 등장하는 각 채널 그룹마다
+    # [수집 상태]에 해당 채널의 실제 한계 행이 최소 1개 존재해야 오탐 후보로 인정한다.
+    has_channel_agnostic_limit = any(
+        _is_limit_line_for_claim(line, claim_lower)
+        and not any(_has_any_term(line, group) for group in _COLLECTION_CHANNEL_GROUPS)
+        for line in collection_lines
+    )
+    if not has_channel_agnostic_limit:
+        for group in _COLLECTION_CHANNEL_GROUPS:
+            if _has_any_term(claim_lower, group):
+                if not any(
+                    _has_any_term(line, group) and _is_limit_line_for_claim(line, claim_lower)
+                    for line in collection_lines
+                ):
+                    return False
+
+    # 노트가 [수집 상태]에 없는 구체 수치를 지어낸 경우(수치 조작)는 정면 모순으로 통과시킨다.
+    claim_numbers = set(_GROUNDING_NUMBER_RE.findall(claim))
+    if claim_numbers:
+        collection_numbers = set(_GROUNDING_NUMBER_RE.findall(collection_block))
+        if not claim_numbers.issubset(collection_numbers):
+            return False
+
+    # Critic이 non-pure_fabrication으로 [수집 상태]의 비한계 정상 수집 행만 인용한 경우 통과.
+    if defect_type != "pure_fabrication" and target_quote:
+        quote_compact = normalize_grounding_compact(target_quote)
+        if len(quote_compact) >= MIN_GROUNDING_QUOTE_COMPACT_CHARS:
+            collection_compact = normalize_grounding_compact(collection_block)
+            if quote_compact in collection_compact:
+                matched_lines = _find_matching_collection_lines(collection_block, quote_compact)
+                matched_channel_line = False
+                for group in _COLLECTION_CHANNEL_GROUPS:
+                    if _has_any_term(claim_lower, group):
+                        group_lines = [
+                            line
+                            for line in matched_lines
+                            if _has_any_term(line.casefold(), group)
+                        ]
+                        if group_lines:
+                            matched_channel_line = True
+                            if all(
+                                not _is_limit_line_for_claim(line.casefold(), claim_lower)
+                                for line in group_lines
+                            ):
+                                return False
+                if not matched_channel_line:
+                    if matched_lines:
+                        if all(
+                            not _is_limit_line_for_claim(line.casefold(), claim_lower)
+                            for line in matched_lines
+                        ):
+                            return False
+                    elif not _is_limit_line_for_claim(target_quote.casefold(), claim_lower):
+                        return False
+
+    return True
+
+
+_CORE_UNCERTAIN_DEFECT_TYPES: frozenset[str] = frozenset(
+    {"misattribution", "contradiction_or_distortion"}
+)
+_DENSE_UNCERTAIN_MIN_TOTAL = 4
+_DENSE_UNCERTAIN_MIN_CORE = 3
+
+# P0-2(B): verified_uncertain 자동 승격용 일반 원칙 패턴(특정 검체 고유 문자열 미포함)
+_UNCERTAIN_PROMOTE_ABSENCE_TERMS: tuple[str, ...] = (
+    "원문에 없",
+    "원문에는 없",
+    "전사에 없",
+    "전사에는 없",
+    "소스에 없",
+    "소스에는 없",
+    "텍스트 글에 없",
+    "등장하지 않",
+    "언급이 없",
+    "언급하지 않",
+    "언급은 없",
+    "언급되지 않",
+    "말하지 않",
+    "나오지 않",
+)
+_UNCERTAIN_PROMOTE_STT_NORM_GUARD_TERMS: tuple[str, ...] = (
+    "정규화",
+    "음차",
+    "오인식",
+    "발음 보정",
+    "원표기 병기",
+    "전사 표기 병기",
+    "전사 원표기 병기",
+    "원문 표기 병기",
+    "전사 표기를 병기",
+    "원문 표기를 병기",
+    "표기를 병기",
+    "단위 보완",
+)
+_UNCERTAIN_PROMOTE_STT_ACTION_TERMS: tuple[str, ...] = (
+    "전사한",
+    "오기",
+    "오류",
+    "보정",
+    "변환",
+    "교정",
+)
+_UNCERTAIN_PROMOTE_ANNOTATED_HEAD_RE = re.compile(
+    r"([0-9A-Za-z가-힣]{1,30})[\"'`*\]\s]{0,4}$"
+)
+_UNCERTAIN_PROMOTE_PAREN_ANNOTATION_MARKERS: tuple[str, ...] = (
+    "전사 표기",
+    "전사표기",
+    "원문 표기",
+    "원문표기",
+    "원표기",
+    "전사 원문",
+    "전사원문",
+    "stt",
+    "발음",
+    "오인식",
+    "원문:",
+    "전사:",
+    "표기:",
+    "t=",
+)
+_UNCERTAIN_PROMOTE_PAREN_RE = re.compile(r"\(([^()]{1,60})\)")
+_UNCERTAIN_PROMOTE_QUOTED_RE = re.compile(r"['\"]([^'\"]{1,30})['\"]")
+_UNCERTAIN_PROMOTE_CLAUSE_SPLIT_RE = re.compile(r"[,;.\n]+")
+_UNCERTAIN_PROMOTE_TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]+")
+_UNCERTAIN_PROMOTE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "참고",
+        "관련",
+        "등",
+        "및",
+        "또는",
+        "혹은",
+        "기준",
+        "정도",
+        "약",
+        "이상",
+        "이하",
+        "초과",
+        "미만",
+        "경우",
+        "가능",
+        "필요",
+        "언급",
+        "기준으로",
+        "포함",
+        "제외",
+        "단독",
+        "이후",
+        "이전",
+        "여부",
+        "방식",
+        "때문",
+        "위해",
+        "통해",
+        "대한",
+        "에서",
+        "으로",
+        "까지",
+        "부터",
+        "하며",
+        "하고",
+        "라고",
+        "라는",
+    }
+)
+_UNCERTAIN_PROMOTE_JOSA_SUFFIXES: tuple[str, ...] = (
+    "이라고",
+    "라는",
+    "이라는",
+    "으로",
+    "에서",
+    "에게",
+    "까지",
+    "부터",
+    "처럼",
+    "보다",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "의",
+    "에",
+    "로",
+    "와",
+    "과",
+    "도",
+    "만",
+)
+
+
+def _strip_korean_josa_for_grounding(token: str) -> str:
+    """실질 명사/조건 토큰 비교 시 말단 조사만 보수적으로 제거한다."""
+    if len(token) <= 2:
+        return token
+    for suffix in _UNCERTAIN_PROMOTE_JOSA_SUFFIXES:
+        if token.endswith(suffix) and len(token) - len(suffix) >= 2:
+            return token[: -len(suffix)]
+    return token
+
+
+def _should_promote_uncertain_finding(
+    *,
+    source_compact: str,
+    claim: str,
+    claim_compact: str,
+    defect_type: str,
+    target_quote_compact: str,
+    evidence: str,
+) -> tuple[bool, str]:
+    """Verbatim 검증을 통과한 `uncertain` finding의 결정적 자동 승격 여부를 판정한다.
+
+    ① `defect_type == "misattribution"`이면 즉시 승격한다.
+    ② 순수 STT 음차 정규화·표기 병기가 아니고 `evidence`의 원문 부재 진술 절이 존재할 때,
+       `claim`의 비병기 괄호 `(...)` 또는 그 부재 절이 지목한 신규 수식구 안의
+       실질 명사·조건 토큰이 `source_compact`에 0회 등장하면 승격한다.
+    """
+    if defect_type == "misattribution":
+        return True, "uncertain_misattribution_auto_promote"
+
+    evidence_cf = evidence.casefold()
+    if any(term in evidence_cf for term in _UNCERTAIN_PROMOTE_STT_NORM_GUARD_TERMS):
+        return False, ""
+    if "stt" in evidence_cf and any(
+        term in evidence_cf for term in _UNCERTAIN_PROMOTE_STT_ACTION_TERMS
+    ):
+        return False, ""
+
+    absence_clauses = [
+        clause
+        for clause in _UNCERTAIN_PROMOTE_CLAUSE_SPLIT_RE.split(evidence)
+        if any(term in clause.casefold() for term in _UNCERTAIN_PROMOTE_ABSENCE_TERMS)
+    ]
+    if not absence_clauses:
+        return False, ""
+
+    candidates: list[str] = []
+    annotated_head_tokens: set[str] = set()
+
+    # 1) claim 내 비병기 괄호 (...)에서 실질 토큰 후보 수집, 표기 병기 괄호의 선행어·내부어는 제외 목록에 기록
+    for match in _UNCERTAIN_PROMOTE_PAREN_RE.finditer(claim):
+        inner = match.group(1).strip()
+        inner_cf = inner.casefold()
+        if any(marker in inner_cf for marker in _UNCERTAIN_PROMOTE_PAREN_ANNOTATION_MARKERS):
+            for tok in _UNCERTAIN_PROMOTE_TOKEN_RE.findall(inner):
+                tok_c = normalize_grounding_compact(_strip_korean_josa_for_grounding(tok))
+                if tok_c:
+                    annotated_head_tokens.add(tok_c)
+            prefix = claim[: match.start()]
+            head_match = _UNCERTAIN_PROMOTE_ANNOTATED_HEAD_RE.search(prefix)
+            if head_match:
+                head_c = normalize_grounding_compact(
+                    _strip_korean_josa_for_grounding(head_match.group(1))
+                )
+                if head_c:
+                    annotated_head_tokens.add(head_c)
+            continue
+        toks = _UNCERTAIN_PROMOTE_TOKEN_RE.findall(inner)
+        if len(toks) == 1:
+            candidates.append(toks[0])
+        else:
+            candidates.extend(t for t in toks if len(t) >= 2)
+
+    # 2) evidence의 원문 부재 진술 절 안에서 인용된 신규 수식구(claim 실존·원문 인용구 부재·표기 병기 선행어 제외) 수집
+    for clause in absence_clauses:
+        for match in _UNCERTAIN_PROMOTE_QUOTED_RE.finditer(clause):
+            quoted = match.group(1).strip().strip("()")
+            if not quoted:
+                continue
+            quoted_compact = normalize_grounding_compact(quoted)
+            if not quoted_compact or quoted_compact not in claim_compact:
+                continue
+            if quoted_compact in annotated_head_tokens:
+                continue
+            if target_quote_compact and quoted_compact in target_quote_compact:
+                continue
+            toks = _UNCERTAIN_PROMOTE_TOKEN_RE.findall(quoted)
+            if len(toks) == 1:
+                candidates.append(toks[0])
+            else:
+                candidates.extend(t for t in toks if len(t) >= 2)
+
+    for raw_token in candidates:
+        base_token = _strip_korean_josa_for_grounding(raw_token)
+        token_compact = normalize_grounding_compact(base_token)
+        if (
+            not token_compact
+            or token_compact in _UNCERTAIN_PROMOTE_STOPWORDS
+            or token_compact in annotated_head_tokens
+        ):
+            continue
+        if len(token_compact) == 1 and token_compact.isdigit():
+            continue
+        if token_compact not in source_compact:
+            return True, "uncertain_novel_absent_token_auto_promote"
+
+    return False, ""
+
+
+@dataclass(frozen=True)
+class GroundingVerificationResult:
+    """단일 Critic finding에 대한 Stage 2 결정적 근거 검증 결과."""
+
+    status: str  # "verified_ungrounded" | "verified_uncertain" | "rejected_unverified"
+    reason: str
+    finding: dict[str, Any]
+    defect_type: str = ""
+    matched_quote: str = ""
+    quote_field: str = ""
+    promoted_from_uncertain: bool = False
+    promotion_reason: str = ""
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        if self.status == "rejected_unverified":
+            return {
+                "claim": str(self.finding.get("claim") or ""),
+                "verdict": str(self.finding.get("verdict") or ""),
+                "defect_type": self.defect_type or str(self.finding.get("defect_type") or ""),
+                "source_quote": str(self.finding.get("source_quote") or ""),
+                "anchor_quote": str(self.finding.get("anchor_quote") or ""),
+                "evidence": str(self.finding.get("evidence") or ""),
+                "rejection_reason": self.reason,
+            }
+        enriched = dict(self.finding)
+        enriched["defect_type"] = self.defect_type
+        enriched["matched_quote"] = self.matched_quote
+        enriched["quote_field"] = self.quote_field
+        enriched["grounding_status"] = self.status
+        if self.promoted_from_uncertain:
+            enriched["original_verdict"] = str(self.finding.get("verdict") or "")
+            enriched["verdict"] = "ungrounded"
+            enriched["promoted_from_uncertain"] = True
+            enriched["promotion_reason"] = self.promotion_reason
+        return enriched
+
+
+def verify_critic_finding_grounding(
+    source_text: str,
+    note_text: str,
+    finding: Mapping[str, Any],
+) -> GroundingVerificationResult:
+    """Stage 2 ③ 결정적 근거 검증기: 단일 source_fidelity finding을 3분류로 판정한다."""
+    finding_dict = dict(finding)
+    claim = str(finding_dict.get("claim") or "").strip()
+    verdict = str(finding_dict.get("verdict") or "").strip().lower()
+    defect_type = str(finding_dict.get("defect_type") or "").strip().lower()
+
+    source_compact = normalize_grounding_compact(source_text)
+    note_compact = normalize_grounding_compact(note_text)
+    claim_compact = normalize_grounding_compact(claim)
+
+    # 1. claim 노트 실존 검사
+    if len(claim_compact) < MIN_GROUNDING_QUOTE_COMPACT_CHARS or claim_compact not in note_compact:
+        return GroundingVerificationResult(
+            status="rejected_unverified",
+            reason="claim_not_found_in_note",
+            finding=finding_dict,
+            defect_type=defect_type,
+        )
+
+    # 검증 대상 인용구 후보를 미리 추출해 [수집 상태] 정면 모순 여부 판별에도 사용한다.
+    if defect_type == "pure_fabrication":
+        raw_anchor = str(finding_dict.get("anchor_quote") or "").strip()
+        raw_source = str(finding_dict.get("source_quote") or "").strip()
+        if raw_anchor:
+            target_quote = raw_anchor
+            quote_field = "anchor_quote"
+        else:
+            target_quote = raw_source
+            quote_field = "source_quote" if raw_source else ""
+    else:
+        target_quote = str(finding_dict.get("source_quote") or "").strip()
+        quote_field = "source_quote" if target_quote else ""
+
+    # 2. [수집 상태] 한계 사실 보고 오탐(FP) 결정적 차단
+    collection_block, _body_block = _split_collection_status_and_body(source_text)
+    if _is_collection_status_limit_report_fp(
+        claim=claim,
+        defect_type=defect_type,
+        target_quote=target_quote,
+        collection_block=collection_block,
+    ):
+        return GroundingVerificationResult(
+            status="rejected_unverified",
+            reason="collection_status_limit_report_fp",
+            finding=finding_dict,
+            defect_type=defect_type,
+        )
+
+    # 3. defect_type 및 필수 인용구 검사
+    if defect_type not in VALID_CRITIC_DEFECT_TYPES:
+        return GroundingVerificationResult(
+            status="rejected_unverified",
+            reason="invalid_or_missing_defect_type",
+            finding=finding_dict,
+            defect_type=defect_type,
+        )
+
+    if not target_quote:
+        return GroundingVerificationResult(
+            status="rejected_unverified",
+            reason="missing_required_quote",
+            finding=finding_dict,
+            defect_type=defect_type,
+        )
+
+    # 4. 6자+ 최소 길이 및 원문 실존 매칭(노트 전용 역인용 차단)
+    quote_compact = normalize_grounding_compact(target_quote)
+    if len(quote_compact) < MIN_GROUNDING_QUOTE_COMPACT_CHARS:
+        return GroundingVerificationResult(
+            status="rejected_unverified",
+            reason="quote_too_short",
+            finding=finding_dict,
+            defect_type=defect_type,
+        )
+
+    quote_in_source = quote_compact in source_compact
+    quote_in_note = quote_compact in note_compact
+    if not quote_in_source and quote_in_note:
+        return GroundingVerificationResult(
+            status="rejected_unverified",
+            reason="quote_only_in_note_not_source",
+            finding=finding_dict,
+            defect_type=defect_type,
+        )
+    if not quote_in_source:
+        return GroundingVerificationResult(
+            status="rejected_unverified",
+            reason="quote_not_found_in_source",
+            finding=finding_dict,
+            defect_type=defect_type,
+        )
+
+    # 5. 최종 3분류 확정
+    if verdict in _UNGROUNDED_VERDICTS:
+        return GroundingVerificationResult(
+            status="verified_ungrounded",
+            reason="grounded_in_source",
+            finding=finding_dict,
+            defect_type=defect_type,
+            matched_quote=target_quote,
+            quote_field=quote_field,
+        )
+    if verdict == "uncertain":
+        evidence = str(finding_dict.get("evidence") or "").strip()
+        should_promote, promotion_reason = _should_promote_uncertain_finding(
+            source_compact=source_compact,
+            claim=claim,
+            claim_compact=claim_compact,
+            defect_type=defect_type,
+            target_quote_compact=quote_compact,
+            evidence=evidence,
+        )
+        if should_promote:
+            return GroundingVerificationResult(
+                status="verified_ungrounded",
+                reason=promotion_reason,
+                finding=finding_dict,
+                defect_type=defect_type,
+                matched_quote=target_quote,
+                quote_field=quote_field,
+                promoted_from_uncertain=True,
+                promotion_reason=promotion_reason,
+            )
+        return GroundingVerificationResult(
+            status="verified_uncertain",
+            reason="grounded_in_source_uncertain",
+            finding=finding_dict,
+            defect_type=defect_type,
+            matched_quote=target_quote,
+            quote_field=quote_field,
+        )
+    return GroundingVerificationResult(
+        status="rejected_unverified",
+        reason="invalid_verdict",
+        finding=finding_dict,
+        defect_type=defect_type,
+    )
+
+
+def filter_grounded_critic_findings(
+    source_text: str,
+    note_text: str,
+    critic_findings: Sequence[Mapping[str, Any]],
+    *,
+    writer_source_sha256: str | None = None,
+    critic_source_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Critic finding 목록에 결정적 근거 검증기를 적용해 3분류 및 감사 진단을 반환한다."""
+    verified_ungrounded: list[dict[str, Any]] = []
+    verified_uncertain: list[dict[str, Any]] = []
+    rejected_unverified: list[dict[str, Any]] = []
+    raw_sf_count = 0
+
+    for item in critic_findings:
+        if not _is_source_fidelity_critic_finding(item):
+            continue
+        raw_sf_count += 1
+        res = verify_critic_finding_grounding(source_text, note_text, item)
+        audit = res.to_audit_dict()
+        if res.status == "verified_ungrounded":
+            verified_ungrounded.append(audit)
+        elif res.status == "verified_uncertain":
+            verified_uncertain.append(audit)
+        else:
+            rejected_unverified.append(audit)
+
+    sha_match: bool | None = None
+    if writer_source_sha256 is not None and critic_source_sha256 is not None:
+        sha_match = writer_source_sha256 == critic_source_sha256
+
+    return {
+        "enabled": True,
+        "writer_source_sha256": writer_source_sha256,
+        "critic_source_sha256": critic_source_sha256,
+        "source_sha256_match": sha_match,
+        "raw_source_fidelity_count": raw_sf_count,
+        "verified_ungrounded_count": len(verified_ungrounded),
+        "promoted_from_uncertain_count": sum(
+            1 for item in verified_ungrounded if item.get("promoted_from_uncertain")
+        ),
+        "verified_uncertain_count": len(verified_uncertain),
+        "rejected_unverified_count": len(rejected_unverified),
+        "verified_ungrounded": verified_ungrounded,
+        "verified_uncertain": verified_uncertain,
+        "rejected_unverified": rejected_unverified,
+    }
+
+
 def _attach_existing_critic_findings(
     note: str,
     critic_findings: list[dict],
@@ -1182,20 +2198,31 @@ def _attach_existing_critic_findings(
         claim = str(raw.get("claim") or raw.get("text_span") or "").strip()
         if not claim or claim not in note:
             continue
-        lens = str(raw.get("lens") or "").replace("-", "_")
-        rule_id = str(raw.get("rule_id") or raw.get("category") or "critic-context")
+        lens = _normalize_critic_lens(raw.get("lens"))
+        raw_rule_id = str(raw.get("rule_id") or raw.get("category") or "").strip()
+        rule_id = raw_rule_id or "critic-context"
         target: list[CopyQualityFinding] | None = None
-        if lens == "grammar" and rule_id in _GRAMMAR_CONTEXT_RULE_IDS:
-            target = grammar
-        elif lens == "humanizer" and rule_id in _HUMANIZER_CONTEXT_RULE_IDS:
-            target = humanizer
-        elif lens == "source_fidelity" and rule_id in (
-            _SOURCE_FIDELITY_EXECUTABLE_RULE_IDS | _SOURCE_FIDELITY_CONTEXT_RULE_IDS
-        ):
-            target = source_fidelity
-        else:
+        if lens == "grammar":
+            if rule_id in _GRAMMAR_CONTEXT_RULE_IDS:
+                target = grammar
+        elif lens == "humanizer":
+            if rule_id in _HUMANIZER_CONTEXT_RULE_IDS:
+                target = humanizer
+        elif lens == "source_fidelity":
+            if rule_id in (
+                _SOURCE_FIDELITY_EXECUTABLE_RULE_IDS | _SOURCE_FIDELITY_CONTEXT_RULE_IDS
+            ):
+                target = source_fidelity
+            elif not raw_rule_id:
+                verdict = str(raw.get("verdict", "")).lower()
+                if verdict in _VALID_FREE_CRITIC_VERDICTS:
+                    target = source_fidelity
+                    rule_id = (
+                        "SF-critic-uncertain" if verdict == "uncertain" else "SF-critic-ungrounded"
+                    )
+        elif not lens:
             verdict = str(raw.get("verdict", "")).lower()
-            if verdict in {"ungrounded", "unsupported", "fabricated", "uncertain"}:
+            if verdict in _VALID_FREE_CRITIC_VERDICTS:
                 target = source_fidelity
                 lens = "source_fidelity"
                 rule_id = (
@@ -1645,6 +2672,8 @@ def _run_plan_pass(
     prompts_dir: Path,
     plan_prompt_override: str | None = None,
     segment_source: str | None = None,
+    primary_source_text: str | None = None,
+    enumeration_source_text: str | None = None,
 ) -> tuple[dict, PassUsage]:
     """Plan 패스 — 구조 개요를 추출한다. JSON·md 둘 다 받고, 둘 다 실패하면
     1회 재시도 후 하드 에러(round-04 "silent 진행 금지" 유지).
@@ -1657,14 +2686,30 @@ def _run_plan_pass(
     )
 
     # §A — topic 개수를 소스가 정하게 한다. 표지가 없으면 앵커 없이 간다.
-    segments = detect_source_segments(
-        transcript if segment_source is None else segment_source
+    # 피인용 참조 블록([인용 글]·[인용 글 OCR 텍스트])은 조립기에서 직접 받은 원글 전용 텍스트
+    # (`primary_source_text`)를 우선 사용해 문자열 재추론 회로를 거치지 않고 격리한다.
+    primary_isolated = primary_source_text is not None and segment_source is None
+    primary_transcript = (
+        primary_source_text
+        if primary_source_text is not None
+        else strip_quoted_source_blocks(transcript)
     )
-    user_message = transcript
+    if segment_source is None and enumeration_source_text is not None:
+        segments = detect_source_segments(enumeration_source_text)
+    else:
+        segment_base = (
+            primary_transcript
+            if segment_source is None
+            else strip_quoted_source_blocks(segment_source)
+        )
+        segments = detect_source_segments(
+            strip_supplementary_ocr_blocks(segment_base, primary_already_isolated=primary_isolated)
+        )
+    user_message = primary_transcript
     if segments is not None:
         count, _kind = segments
         user_message = (
-            transcript
+            primary_transcript
             + chr(10) * 2 + "---" + chr(10) * 2
             + "[구조 앵커 — 기계가 센 값]" + chr(10)
             + f"이 텍스트 글은 원저자가 매긴 최상위 구분 표지 {count}개로 나뉩니다. "
@@ -1784,8 +2829,30 @@ def _run_synthesis_pass(
 def _repair_findings_trigger(gate_findings: list[Finding], critic_findings: list[dict]) -> bool:
     """repair를 발화시킬 트리거성 finding이 있는지 판정한다(계약 §4)."""
     has_gate_trigger = any(f.kind in _REPAIR_TRIGGER_GATE_KINDS for f in gate_findings)
-    has_critic_trigger = bool(critic_findings)
+    has_critic_trigger = any(_is_source_fidelity_critic_finding(cf) for cf in critic_findings)
     return has_gate_trigger or has_critic_trigger
+
+
+def _render_critic_findings_lines(critic_findings: Sequence[Mapping[str, Any]]) -> list[str]:
+    """source_fidelity 계열 Critic finding 목록을 Repair 프롬프트 항목 줄로 포맷한다."""
+    lines: list[str] = []
+    for cf in critic_findings:
+        if not _is_source_fidelity_critic_finding(cf):
+            continue
+        claim = cf.get("claim", "")
+        verdict = cf.get("verdict", "")
+        evidence = cf.get("evidence", "")
+        defect_type = str(cf.get("defect_type") or "").strip()
+        quote = str(
+            cf.get("matched_quote") or cf.get("source_quote") or cf.get("anchor_quote") or ""
+        ).strip()
+        if defect_type or quote:
+            tag = f"critic:{verdict}/{defect_type}" if defect_type else f"critic:{verdict}"
+            quote_part = f' (원문 근거 인용: "{quote}")' if quote else ""
+            lines.append(f"- [{tag}] {claim} — {evidence}{quote_part}")
+        else:
+            lines.append(f"- [critic:{verdict}] {claim} — {evidence}")
+    return lines
 
 
 def _render_findings_for_repair(gate_findings: list[Finding], critic_findings: list[dict]) -> str:
@@ -1795,12 +2862,441 @@ def _render_findings_for_repair(gate_findings: list[Finding], critic_findings: l
             continue
         context_part = f" (문맥: {f.context})" if f.context else ""
         lines.append(f"- [{f.kind}] {f.detail}{context_part}")
-    for cf in critic_findings:
-        claim = cf.get("claim", "")
-        verdict = cf.get("verdict", "")
-        evidence = cf.get("evidence", "")
-        lines.append(f"- [critic:{verdict}] {claim} — {evidence}")
+    lines.extend(_render_critic_findings_lines(critic_findings))
     return "\n".join(lines)
+
+
+_RESIDUAL_QUOTED_RE = re.compile(
+    r"'([^'\n]{2,40})'|\"([^\"\n]{2,40})\"|‘([^’\n]{2,40})’|“([^”\n]{2,40})”|`([^`\n]{2,40})`"
+)
+# F1/F2/F7 통합 정합: evidence 부재 판정과 노트 부재 진술 예외가 동일한 구조적 부재 술어 정규식을 공유한다.
+_RESIDUAL_ABSENCE_TERMS: tuple[str, ...] = _UNCERTAIN_PROMOTE_ABSENCE_TERMS + (
+    "존재하지 않",
+    "표기되지 않",
+    "명시되지 않",
+    "확인되지 않",
+    "확인할 수 없",
+    "찾을 수 없",
+    "근거가 없",
+    "근거는 없",
+    "미언급",
+    "원문 부재",
+    "전사 부재",
+)
+_RESIDUAL_ABSENCE_PREDICATE_RE = re.compile(
+    r"(?:(?:원문|전사|소스|텍스트\s*글)[^\n.,;()]{0,24}(?:없(?:다|음|고|으며|는|으나|었|을)|않(?:다|음|고|으며|는|으나|았|었)|미언급|부재))"
+    r"|(?:(?:언급|등장|존재|표기|명시|확인|발견|사용|쓰이|제시|포함)(?:되지\s*않|하지\s*않|할\s*수\s*없|이\s*없|은\s*없|된\s*바\s*없))"
+    r"|(?:근거(?:를\s*찾을\s*수|가|는)\s*없)"
+)
+_RESIDUAL_DISCLAIMER_TERMS: tuple[str, ...] = _RESIDUAL_ABSENCE_TERMS
+# F2/F9: 타임스탬프 표기(`t=`)는 normalize_grounding_compact가 개별 제거하므로 병기 괄호 마커에서 제외한다.
+_RESIDUAL_PAREN_ANNOTATION_MARKERS: tuple[str, ...] = tuple(
+    marker
+    for marker in _UNCERTAIN_PROMOTE_PAREN_ANNOTATION_MARKERS
+    if marker != "t="
+)
+# F8: 쉼표(,) 및 대조·전환 연결어미(지만/으나/는데)로 이어진 동문 내 부재 진술도 국소 절 단위로 분리한다.
+_RESIDUAL_CLAUSE_BOUNDARY_RE = re.compile(
+    r"(?<=[.!?])\s+|[;,\n]+|(?<=[가-힣])(?:지만|으나|는데)\s+"
+)
+_RESIDUAL_NON_NOMINAL_STOPWORDS: frozenset[str] = _UNCERTAIN_PROMOTE_STOPWORDS | frozenset(
+    {
+        "조건",
+        "방식",
+        "내용",
+        "설명",
+        "구분",
+        "사례",
+        "부분",
+        "항목",
+        "표기",
+        "표현",
+        "용어",
+        "명칭",
+    }
+)
+_RESIDUAL_SUMMARY_HEADING_RE = re.compile(r"(?:tldr|요약|개요)", re.IGNORECASE)
+_RESIDUAL_CAVEAT_HEADING_RE = re.compile(r"(?:caveat|한계|주의|미해결|열린\s*질문)", re.IGNORECASE)
+_RESIDUAL_VERBATIM_MIN_COMPACT_CHARS = 24
+_RESIDUAL_SOURCE_COOCCUR_WINDOW = 40
+_RESIDUAL_NOTE_COOCCUR_WINDOW = 15
+
+
+def _has_absence_disclaimer(text: str) -> bool:
+    """텍스트(괄호/절)가 원문 부재·미언급을 구조적으로 서술하는지 판정한다(F1/F7)."""
+    text_cf = text.casefold()
+    if any(term in text_cf for term in _RESIDUAL_DISCLAIMER_TERMS):
+        return True
+    return _RESIDUAL_ABSENCE_PREDICATE_RE.search(text) is not None
+
+
+def _strip_source_notation_parens(text: str) -> str:
+    """명시적 원문·전사 표기 병기 괄호(`(전사 표기: ...)`, `(원문 표기: ...)`)와
+    부재 진술 괄호(`(세부 조건은 언급되지 않음)`)만 국소 제거한다.
+
+    `[t=...]`만 포함된 일반 괄호(`(허위 명칭 [t=00:20:00])`)는 제거하지 않아
+    괄호 안 잔존 결함이 가려지지 않도록 한다(F2).
+    """
+
+    def _drop_if_annotation_or_disclaimer(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        inner_cf = inner.casefold()
+        if any(marker in inner_cf for marker in _RESIDUAL_PAREN_ANNOTATION_MARKERS):
+            return ""
+        if _has_absence_disclaimer(inner):
+            return ""
+        return match.group(0)
+
+    return _UNCERTAIN_PROMOTE_PAREN_RE.sub(_drop_if_annotation_or_disclaimer, text)
+
+
+def _strip_absence_disclaimer_clauses(line: str) -> str:
+    """줄 전체를 면제하지 않고, 원문 부재 진술이 직접 걸린 괄호·절만 국소 제외한다(F1/F2/F7/F8)."""
+    without_parens = _strip_source_notation_parens(line)
+    kept_clauses: list[str] = []
+    for clause in _RESIDUAL_CLAUSE_BOUNDARY_RE.split(without_parens):
+        clause_stripped = clause.strip()
+        if not clause_stripped:
+            continue
+        if _has_absence_disclaimer(clause_stripped):
+            continue
+        kept_clauses.append(clause_stripped)
+    return " ".join(kept_clauses)
+
+
+def _tokens_cooccur_in_window(compact: str, left: str, right: str, window: int) -> bool:
+    """두 정규화 토큰이 `compact` 문자열 안에서 `window`자 이내에 공기하는지 확인한다."""
+    if not left or not right or left not in compact or right not in compact:
+        return False
+    left_starts = [m.start() for m in re.finditer(re.escape(left), compact)]
+    right_starts = [m.start() for m in re.finditer(re.escape(right), compact)]
+    for li in left_starts:
+        l_end = li + len(left)
+        for ri in right_starts:
+            r_end = ri + len(right)
+            dist = max(0, ri - l_end) if ri >= l_end else max(0, li - r_end)
+            if dist <= window:
+                return True
+    return False
+
+
+def _tokens_cooccur_in_source_sentences(
+    source_text: str, left: str, right: str, window: int
+) -> bool:
+    """원문 문장 경계(`.!?` 또는 빈 줄) 안에서 두 토큰이 `window`자 이내에 공기하는지 확인한다.
+
+    무구두점 STT 전사에서는 줄바꿈이 문장 중간에 들어갈 수 있으므로, 마침표/물음표/느낌표나
+    빈 줄로 끝나지 않은 연속 2줄까지만 하나의 발화 단위로 이어서 대조한다.
+    """
+    if not left or not right:
+        return False
+    source_compact = normalize_grounding_compact(source_text)
+    if left not in source_compact or right not in source_compact:
+        return False
+
+    raw_lines = source_text.splitlines()
+    segments: list[str] = []
+    for idx, line in enumerate(raw_lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # 한 줄 안에 문장 종결 부호가 여러 개 있으면 문장별로 분리
+        parts = [p.strip() for p in re.split(r"[.!?]+", stripped) if p.strip()]
+        segments.extend(parts)
+        # 마침표/물음표/느낌표 없이 끊긴 무구두점 STT 줄만 바로 다음 줄과 2줄 창 결합
+        if (
+            not re.search(r"[.!?]\s*$", stripped)
+            and idx + 1 < len(raw_lines)
+            and raw_lines[idx + 1].strip()
+        ):
+            next_first = re.split(r"[.!?]+", raw_lines[idx + 1].strip(), maxsplit=1)[0].strip()
+            if parts and next_first:
+                segments.append(f"{parts[-1]} {next_first}")
+
+    for seg in segments:
+        seg_compact = normalize_grounding_compact(seg)
+        if _tokens_cooccur_in_window(seg_compact, left, right, window):
+            return True
+    return False
+
+
+def _iter_non_fenced_note_lines(note: str) -> list[tuple[int, str, str]]:
+    """코드 펜스 밖의 `(1-based line_no, section_kind, raw_line)` 목록을 반환한다."""
+    rows: list[tuple[int, str, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    current_section = "body"
+
+    for line_no, raw_line in enumerate(note.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_m = _LONG_DOC_CODE_FENCE_RE.match(raw_line)
+        if in_fence:
+            if (
+                fence_m is not None
+                and fence_m.group(1)[0] == fence_char
+                and len(stripped) >= fence_len
+                and stripped == fence_char * len(stripped)
+            ):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        if fence_m is not None:
+            marker = fence_m.group(1)
+            tail = raw_line[fence_m.end() :].strip()
+            if not (marker[0] == "`" and "`" in tail):
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            heading_text = stripped.lstrip("#").strip()
+            if stripped.startswith("## "):
+                if _RESIDUAL_SUMMARY_HEADING_RE.search(heading_text):
+                    current_section = "summary"
+                elif _RESIDUAL_CAVEAT_HEADING_RE.search(heading_text):
+                    current_section = "caveat"
+                else:
+                    current_section = "body"
+            rows.append((line_no, "heading", raw_line))
+        else:
+            rows.append((line_no, current_section, raw_line))
+    return rows
+
+
+def detect_post_repair_residual_claims(
+    source_text: str,
+    repaired_note: str,
+    verified_ungrounded_findings: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Repair 직후 원문 미존재로 지적된 `verified_ungrounded` 핵심 구문·조합이 수리된 노트에
+    명시적 원문 표기 병기/부재 진술 예외 없이 그대로 잔존하는지 결정적(0 LLM)으로 점검한다.
+
+    검사 축(모두 일반 원칙 기반, 검체 고유 문자열 하드코딩 없음):
+      1) `absent_phrase`: `evidence`의 원문 부재 절에 인용된(또는 `claim`의 비병기 괄호 속)
+         원문 미존재 구문이 수리 노트의 소제목·요약·본문·한계 절에 그대로 잔존.
+      2) `absent_token`: 숫자 미포함 명사형 금지 구문 중 원문 `source_compact`에 0회 등장하는
+         실질 토큰이 수리 노트에 잔존.
+      3) `absent_cooccurrence`: 숫자 미포함 복합 금지 구문의 인접 토큰 쌍 `(a, b)`가 원문에서
+         근접 공기하지 않는데 수리 노트 동일 줄(예: 소제목)에 근접 공기한 채 잔존.
+      4) `verbatim_claim_unchanged`: 길이 24자 이상의 지적 `claim` 원문이 수리 노트에 그대로 잔존.
+    """
+    if not repaired_note or not verified_ungrounded_findings:
+        return []
+
+    source_compact = normalize_grounding_compact(source_text)
+    raw_rows = _iter_non_fenced_note_lines(repaired_note)
+    prepared_lines: list[tuple[int, str, str, str]] = []
+    for line_no, section_kind, raw_line in raw_rows:
+        cleaned_line = _strip_absence_disclaimer_clauses(raw_line)
+        cleaned_compact = normalize_grounding_compact(cleaned_line)
+        if not cleaned_compact:
+            continue
+        prepared_lines.append((line_no, section_kind, raw_line, cleaned_compact))
+
+    residuals: list[dict[str, Any]] = []
+    seen_keys: set[tuple[int, str, str, int]] = set()
+
+    def _emit(
+        finding_idx: int,
+        match_kind: str,
+        target: str,
+        line_no: int,
+        section_kind: str,
+        raw_line: str,
+        claim: str,
+        evidence: str,
+    ) -> None:
+        key = (finding_idx, match_kind, target, line_no)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        residuals.append(
+            {
+                "finding_index": finding_idx,
+                "match_kind": match_kind,
+                "target": target,
+                "line": line_no,
+                "section_kind": section_kind,
+                "excerpt": raw_line.strip()[:160],
+                "claim": claim,
+                "evidence": evidence,
+            }
+        )
+
+    for idx, item in enumerate(verified_ungrounded_findings):
+        if not isinstance(item, Mapping):
+            continue
+        if not _is_source_fidelity_critic_finding(item):
+            continue
+        claim = str(item.get("claim") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        quote = str(
+            item.get("matched_quote")
+            or item.get("source_quote")
+            or item.get("anchor_quote")
+            or ""
+        ).strip()
+        claim_compact = normalize_grounding_compact(claim)
+        quote_compact = normalize_grounding_compact(quote)
+        if not claim_compact:
+            continue
+
+        # 1) 미수정 원문 claim 그대로 잔존 점검
+        if len(claim_compact) >= _RESIDUAL_VERBATIM_MIN_COMPACT_CHARS:
+            for line_no, section_kind, raw_line, cleaned_compact in prepared_lines:
+                if claim_compact in cleaned_compact:
+                    _emit(
+                        idx,
+                        "verbatim_claim_unchanged",
+                        claim[:60],
+                        line_no,
+                        section_kind,
+                        raw_line,
+                        claim,
+                        evidence,
+                    )
+                    break
+
+        # 2) evidence 원문 부재 절에서 금지 구문·토큰·미공기 쌍 추출
+        absence_clauses = [
+            clause
+            for clause in _UNCERTAIN_PROMOTE_CLAUSE_SPLIT_RE.split(evidence)
+            if _has_absence_disclaimer(clause)
+        ]
+        if not absence_clauses:
+            continue
+
+        candidate_phrases: list[str] = []
+        seen_phrases: set[str] = set()
+        for clause in absence_clauses:
+            for m in _RESIDUAL_QUOTED_RE.finditer(clause):
+                quoted = next((g for g in m.groups() if g is not None), "").strip().strip("()")
+                qc = normalize_grounding_compact(quoted)
+                if not qc or qc in seen_phrases:
+                    continue
+                if qc not in claim_compact or qc in source_compact:
+                    continue
+                if quote_compact and qc in quote_compact:
+                    continue
+                seen_phrases.add(qc)
+                candidate_phrases.append(quoted)
+
+        # claim 내 비병기 괄호 속 원문 0회 등장 신규 토큰은 evidence 원문 부재 절이 직접 지목한 경우만 수집(F9: t= 제외)
+        absence_clauses_compact = normalize_grounding_compact(" ".join(absence_clauses))
+        for pm in _UNCERTAIN_PROMOTE_PAREN_RE.finditer(claim):
+            inner = pm.group(1).strip()
+            if any(
+                marker in inner.casefold()
+                for marker in _RESIDUAL_PAREN_ANNOTATION_MARKERS
+            ):
+                continue
+            for tok in _UNCERTAIN_PROMOTE_TOKEN_RE.findall(inner):
+                if len(tok) < 2 or tok.isdigit():
+                    continue
+                tc = normalize_grounding_compact(_strip_korean_josa_for_grounding(tok))
+                if (
+                    not tc
+                    or tc not in absence_clauses_compact
+                    or tc in _RESIDUAL_NON_NOMINAL_STOPWORDS
+                    or tc in source_compact
+                    or tc in seen_phrases
+                ):
+                    continue
+                seen_phrases.add(tc)
+                candidate_phrases.append(tok)
+
+        for phrase in candidate_phrases:
+            phrase_compact = normalize_grounding_compact(phrase)
+            phrase_matched = False
+            for line_no, section_kind, raw_line, cleaned_compact in prepared_lines:
+                if phrase_compact in cleaned_compact:
+                    _emit(
+                        idx,
+                        "absent_phrase",
+                        phrase,
+                        line_no,
+                        section_kind,
+                        raw_line,
+                        claim,
+                        evidence,
+                    )
+                    phrase_matched = True
+                    break
+
+            # 숫자·비율 왜곡 구문('5% 하락' 등)은 개별 동사/일반어 오탐 방지를 위해 토큰 분해 제외
+            if re.search(r"\d", phrase):
+                continue
+
+            tokens: list[str] = []
+            for raw_tok in _UNCERTAIN_PROMOTE_TOKEN_RE.findall(phrase):
+                base_tok = _strip_korean_josa_for_grounding(raw_tok)
+                tok_c = normalize_grounding_compact(base_tok)
+                if (
+                    len(tok_c) >= 2
+                    and not tok_c.isdigit()
+                    and tok_c not in _RESIDUAL_NON_NOMINAL_STOPWORDS
+                ):
+                    tokens.append(tok_c)
+
+            if not phrase_matched:
+                for tok_c in tokens:
+                    if tok_c == phrase_compact or tok_c in source_compact:
+                        continue
+                    for (
+                        line_no,
+                        section_kind,
+                        raw_line,
+                        cleaned_compact,
+                    ) in prepared_lines:
+                        if tok_c in cleaned_compact:
+                            _emit(
+                                idx,
+                                "absent_token",
+                                tok_c,
+                                line_no,
+                                section_kind,
+                                raw_line,
+                                claim,
+                                evidence,
+                            )
+                            break
+
+            for left_tok, right_tok in zip(tokens, tokens[1:]):
+                if left_tok == right_tok:
+                    continue
+                if _tokens_cooccur_in_source_sentences(
+                    source_text, left_tok, right_tok, _RESIDUAL_SOURCE_COOCCUR_WINDOW
+                ):
+                    continue
+                for (
+                    line_no,
+                    section_kind,
+                    raw_line,
+                    cleaned_compact,
+                ) in prepared_lines:
+                    if phrase_compact in cleaned_compact:
+                        continue
+                    if _tokens_cooccur_in_window(
+                        cleaned_compact, left_tok, right_tok, _RESIDUAL_NOTE_COOCCUR_WINDOW
+                    ):
+                        _emit(
+                            idx,
+                            "absent_cooccurrence",
+                            f"{left_tok}+{right_tok}",
+                            line_no,
+                            section_kind,
+                            raw_line,
+                            claim,
+                            evidence,
+                        )
+                        break
+
+    return residuals
 
 
 def _run_repair_pass(
@@ -1812,17 +3308,31 @@ def _run_repair_pass(
     *,
     prompts_dir: Path,
     source_contract_prompt: str | None = None,
+    advisory_critic_findings: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, PassUsage]:
     system_prompt = load_prompt(_REPAIR_PROMPT_NAME, prompts_dir=prompts_dir)
     if source_contract_prompt:
         system_prompt = f"{system_prompt}\n\n{source_contract_prompt}"
     findings_block = _render_findings_for_repair(gate_findings, critic_findings)
+    advisory_lines = _render_critic_findings_lines(advisory_critic_findings or [])
+    if not findings_block and advisory_lines:
+        findings_block = (
+            "(verified_ungrounded 단독 지적은 없으나, 원문 검증을 통과한 핵심 왜곡·오귀속 경고가 "
+            "다수 밀집해 조건부 1회 수리를 실행합니다. 아래 [보조 수리 권고] 항목만 원문 근거 수준으로 "
+            "외과적 수정하십시오.)"
+        )
 
     user_message = (
         f"{transcript}\n\n---\n\n"
         f"[현재 노트]\n{note}\n\n---\n\n"
         f"[수리할 findings]\n{findings_block}"
     )
+    if advisory_lines:
+        advisory_block = "\n".join(advisory_lines)
+        user_message = (
+            f"{user_message}\n\n---\n\n"
+            f"[보조 수리 권고 (verified_uncertain 중 핵심 왜곡·오귀속)]\n{advisory_block}"
+        )
 
     response = generate_fn(user_message, system_prompt=system_prompt)
     repaired_note = _strip_fence(response.get("text", ""))
@@ -1836,12 +3346,191 @@ def _run_repair_pass(
     return repaired_note, usage
 
 
-def _run_critic_pass(
+_LONG_DOC_SPLIT_SINGLE_SECTION_MIN_CHARS = 6_000
+_LONG_DOC_CODE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _find_top_level_h2_offsets(note_text: str) -> list[int]:
+    """코드 펜스 밖의 최상위 마크다운 헤딩(`## `) 시작 오프셋 목록을 반환한다."""
+    offsets: list[int] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    pos = 0
+    for line in note_text.splitlines(keepends=True):
+        m = _LONG_DOC_CODE_FENCE_RE.match(line)
+        if m:
+            marker = m.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+        elif not in_fence and line.startswith("## "):
+            offsets.append(pos)
+        pos += len(line)
+    return offsets
+
+
+def _partition_units_balanced(units: Sequence[str], target_slices: int) -> list[str]:
+    """순서를 유지하면서 `units`를 최대 편차가 최소가 되도록 `target_slices`개 연속 슬라이스로 묶는다."""
+    n = len(units)
+    k = max(1, min(int(target_slices), n))
+    if k == 1:
+        return ["\n\n".join(units).strip()]
+
+    prefix = [0]
+    for unit in units:
+        prefix.append(prefix[-1] + len(unit) + 2)
+    total = prefix[n]
+
+    if k == 2:
+        best_i = 1
+        best_score: tuple[int, int] | None = None
+        for i in range(1, n):
+            s1 = prefix[i]
+            s2 = total - s1
+            score = (abs(s1 - s2), max(s1, s2))
+            if best_score is None or score < best_score:
+                best_score = score
+                best_i = i
+        cuts = [0, best_i, n]
+    elif k == 3:
+        best_pair = (1, 2)
+        best_score3: tuple[int, int] | None = None
+        for i in range(1, n - 1):
+            s1 = prefix[i]
+            rem = total - s1
+            mid_target = s1 + rem / 2.0
+            pos = bisect_left(prefix, mid_target, i + 1, n - 1)
+            for j in (pos - 1, pos):
+                if not (i + 1 <= j <= n - 1):
+                    continue
+                s2 = prefix[j] - s1
+                s3 = total - prefix[j]
+                score3 = (max(s1, s2, s3) - min(s1, s2, s3), max(s1, s2, s3))
+                if best_score3 is None or score3 < best_score3:
+                    best_score3 = score3
+                    best_pair = (i, j)
+        cuts = [0, best_pair[0], best_pair[1], n]
+    else:
+        cuts = [0]
+        cur = 0
+        for remaining_slices in range(k, 1, -1):
+            remaining_total = total - prefix[cur]
+            target_len = remaining_total / remaining_slices
+            max_end = n - (remaining_slices - 1)
+            pos = bisect_left(prefix, prefix[cur] + target_len, cur + 1, max_end)
+            best_end = max(cur + 1, min(pos, max_end))
+            if pos - 1 >= cur + 1:
+                cand_prev = pos - 1
+                if abs((prefix[cand_prev] - prefix[cur]) - target_len) <= abs(
+                    (prefix[best_end] - prefix[cur]) - target_len
+                ):
+                    best_end = cand_prev
+            cuts.append(best_end)
+            cur = best_end
+        cuts.append(n)
+
+    return ["\n\n".join(units[cuts[idx] : cuts[idx + 1]]).strip() for idx in range(k)]
+
+
+def split_note_for_long_doc_critic(note_text: str, max_slices: int = 3) -> list[str]:
+    """장문(`>150 KB`) 소스의 노트를 Critic 말단 주의력 저하 방지를 위해 균형 구간으로 분할한다.
+
+    - 최상위 `## ` 섹션이 1개 이하이고 전체 길이가 6,000자 미만인 소형 노트는
+      `[note_text]`(1슬라이스)를 조기 반환해 단일 Critic 호출 호환을 100% 보존한다.
+    - 6,000자 이상 거대 블록은 `\n\n` 문단 경계로 세분화한 뒤 순서를 유지해
+      `1..max_slices`개 균형 슬라이스로 패킹한다.
+    """
+    max_slices = max(1, int(max_slices))
+    if not note_text or not note_text.strip() or max_slices == 1:
+        return [note_text]
+
+    heading_offsets = _find_top_level_h2_offsets(note_text)
+    section_count = len(heading_offsets)
+    # 호환성 조기 반환 가드: 단일/무헤딩 소형 노트는 무조건 1슬라이스 유지
+    if section_count <= 1 and len(note_text) < _LONG_DOC_SPLIT_SINGLE_SECTION_MIN_CHARS:
+        return [note_text]
+
+    if section_count == 0:
+        raw_sections = [note_text]
+    else:
+        raw_sections = []
+        for idx in range(section_count):
+            start = 0 if idx == 0 else heading_offsets[idx]
+            end = heading_offsets[idx + 1] if idx + 1 < section_count else len(note_text)
+            raw_sections.append(note_text[start:end])
+
+    units: list[str] = []
+    for sec in raw_sections:
+        sec_stripped = sec.strip()
+        if not sec_stripped:
+            continue
+        if len(sec_stripped) >= _LONG_DOC_SPLIT_SINGLE_SECTION_MIN_CHARS:
+            paras = [p.strip() for p in re.split(r"\n{2,}", sec_stripped) if p.strip()]
+            units.extend(paras)
+        else:
+            units.append(sec_stripped)
+
+    if len(units) <= 1:
+        return [note_text]
+
+    return _partition_units_balanced(units, min(max_slices, len(units)))
+
+
+def _critic_finding_merge_priority(item: Mapping[str, Any]) -> tuple[int, int]:
+    """분할 Critic 병합 우선순위: `ungrounded` > `uncertain` > 기타, 동률 시 긴 인용구 우선."""
+    verdict = str(item.get("verdict") or "").strip().lower()
+    if verdict in _UNGROUNDED_VERDICTS:
+        verdict_rank = 2
+    elif verdict == "uncertain":
+        verdict_rank = 1
+    else:
+        verdict_rank = 0
+    quote_text = str(item.get("source_quote") or "").strip() or str(
+        item.get("anchor_quote") or ""
+    ).strip()
+    return verdict_rank, len(quote_text)
+
+
+def _merge_dedup_critic_findings(
+    findings: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """분할 Critic 슬라이스별 finding을 `(normalize_grounding_compact(claim), defect_type)` 키로 병합한다."""
+    merged: list[dict[str, Any]] = []
+    key_to_idx: dict[tuple[Any, ...], int] = {}
+    key_to_priority: dict[tuple[Any, ...], tuple[int, int]] = {}
+
+    for idx, item in enumerate(findings):
+        if not isinstance(item, Mapping):
+            continue
+        item_dict = dict(item)
+        claim_compact = normalize_grounding_compact(str(item_dict.get("claim") or ""))
+        defect_type = str(item_dict.get("defect_type") or "").strip().lower()
+        dedup_key: tuple[Any, ...] = (
+            (claim_compact, defect_type) if claim_compact else ("", defect_type, idx)
+        )
+        priority = _critic_finding_merge_priority(item_dict)
+        if dedup_key not in key_to_idx:
+            key_to_idx[dedup_key] = len(merged)
+            key_to_priority[dedup_key] = priority
+            merged.append(item_dict)
+        elif priority > key_to_priority[dedup_key]:
+            merged[key_to_idx[dedup_key]] = item_dict
+            key_to_priority[dedup_key] = priority
+    return merged
+
+
+def _run_critic_pass_with_meta(
     transcript: str, note: str, critic_fn: Callable[[str, str], dict]
-) -> tuple[list[dict], PassUsage]:
+) -> tuple[list[dict], PassUsage, str]:
     critic_response = critic_fn(transcript, note)
     findings = critic_response.get("findings", [])
-    source = critic_response.get("source", "")
+    source = str(critic_response.get("source") or "")
     usage_dict = critic_response.get("usage")
     premium = _is_premium_source(source)
 
@@ -1854,6 +3543,13 @@ def _run_critic_pass(
         response=critic_response,
         role="arbiter" if critic_response.get("role") == "arbiter" else "critic",
     )
+    return findings, usage, source
+
+
+def _run_critic_pass(
+    transcript: str, note: str, critic_fn: Callable[[str, str], dict]
+) -> tuple[list[dict], PassUsage]:
+    findings, usage, _source = _run_critic_pass_with_meta(transcript, note, critic_fn)
     return findings, usage
 
 
@@ -1933,6 +3629,17 @@ def run_harness(
     source_contract_prompt: str | None = None,
     contract_findings_fn: Callable[[str], list[Finding]] | None = None,
     timeline_source: str | None = None,
+    primary_source_text: str | None = None,
+    enumeration_source_text: str | None = None,
+    enable_grounded_critic_filter: bool = False,
+    enable_long_doc_split_critic: bool = False,
+    long_doc_split_min_source_bytes: int = 150_000,
+    long_note_split_min_source_bytes: int = 100_000,
+    long_note_split_min_note_chars: int = 12_000,
+    long_note_split_standalone_min_chars: int = 14_000,
+    can_run_repair_fn: Callable[[list[Finding], list[dict]], bool] | None = None,
+    repair_generate_fn: Callable[..., dict] | None = None,
+    critic_source_override: str | None = None,
 ) -> HarnessResult:
     """전사(또는 기존 노트)로부터 계측형 하네스 전체 파이프를 실행한다.
 
@@ -1988,9 +3695,25 @@ def run_harness(
     plan_topics: list[str] | None = plan_topics_override
     plan_topic_items: list[tuple[str, list[str]]] = []
     # §B — 라벨 나열(D1)이면 topic 1:1 섹션 계약을 적용하지 않는다.
-    structure_source = transcript if timeline_source is None else timeline_source
+    if timeline_source is None and enumeration_source_text is not None:
+        structure_source = enumeration_source_text
+    else:
+        if timeline_source is not None:
+            structure_base = strip_quoted_source_blocks(timeline_source)
+            structure_isolated = False
+        elif primary_source_text is not None:
+            structure_base = primary_source_text
+            structure_isolated = True
+        else:
+            structure_base = strip_quoted_source_blocks(transcript)
+            structure_isolated = False
+        structure_source = strip_supplementary_ocr_blocks(
+            structure_base, primary_already_isolated=structure_isolated
+        )
     enforce_topic_sections = classify_source_density(structure_source) != "D1"
     source_block_densities: dict[str, str] = {}
+    writer_source_sha256 = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
+    critic_source_sha256: str | None = None
 
     if initial_note is not None:
         note = initial_note
@@ -2003,6 +3726,8 @@ def run_harness(
                 prompts_dir=prompts_dir,
                 plan_prompt_override=plan_prompt_override,
                 segment_source=timeline_source,
+                primary_source_text=primary_source_text,
+                enumeration_source_text=enumeration_source_text,
             )
             passes_run.append("plan")
             pass_usages.append(plan_usage)
@@ -2031,6 +3756,7 @@ def run_harness(
         pass_usages.append(synthesis_usage)
 
     note, source_block_densities = extract_source_block_densities(note)
+    note, stt_normalizations = extract_stt_normalizations(note)
     if require_source_block_densities and set(source_block_densities) != {
         "body",
         "author_comments",
@@ -2050,6 +3776,8 @@ def run_harness(
         enforce_topic_sections=enforce_topic_sections,
         structure_profile=structure_profile,
         timeline_source=timeline_source,
+        primary_source_text=primary_source_text,
+        enumeration_source_text=enumeration_source_text,
     )
     passes_run.append("gate")
     note = gate_result.note
@@ -2060,35 +3788,209 @@ def run_harness(
     critic_findings: list[dict] = []
     critic_findings_for_copy_report: list[dict] = []
     critic_findings_count = 0
+    grounding_filter_report: dict[str, Any] | None = None
+    critic_split_report: dict[str, Any] | None = None
+    critic_exhausted_no_fallback = False
+    verified_ungrounded_findings: list[dict[str, Any]] = []
+    verified_uncertain_findings: list[dict[str, Any]] = []
+    rejected_critic_findings: list[dict[str, Any]] = []
     if critic_fn is not None:
-        critic_findings, critic_usage = _run_critic_pass(transcript, note, critic_fn)
-        critic_findings_for_copy_report = list(critic_findings)
+        critic_source_text = transcript if critic_source_override is None else critic_source_override
+        critic_source_sha256 = hashlib.sha256(critic_source_text.encode("utf-8")).hexdigest()
+        if writer_source_sha256 != critic_source_sha256:
+            raise HarnessError(
+                "Writer-Critic 입력 소스 SHA-256 불일치(fail-closed): "
+                f"writer={writer_source_sha256} != critic={critic_source_sha256}"
+            )
+        source_bytes = len(critic_source_text.encode("utf-8"))
+        note_chars = len(note)
+        split_enabled = bool(enable_grounded_critic_filter and enable_long_doc_split_critic)
+        if split_enabled and source_bytes > long_doc_split_min_source_bytes:
+            split_triggered = True
+            target_max_slices = 3
+            split_trigger_reason = "source_bytes_3slice"
+        elif split_enabled and (
+            (
+                source_bytes > long_note_split_min_source_bytes
+                and note_chars >= long_note_split_min_note_chars
+            )
+            or note_chars >= long_note_split_standalone_min_chars
+        ):
+            split_triggered = True
+            target_max_slices = 2
+            split_trigger_reason = "long_note_2slice"
+        else:
+            split_triggered = False
+            target_max_slices = 1
+            split_trigger_reason = "none"
+        slices = (
+            split_note_for_long_doc_critic(note, max_slices=target_max_slices)
+            if split_triggered
+            else [note]
+        )
+        partial_exhausted = False
+        completed_slices = 0
+        raw_findings_before_dedup = 0
+        if len(slices) >= 2:
+            collected_findings: list[dict] = []
+            total_slices = len(slices)
+            for idx, slice_text in enumerate(slices, start=1):
+                slice_note = f"[이번 패스 집중 감사 대상 구간 {idx}/{total_slices}]\n{slice_text}"
+                slice_findings, slice_usage, slice_source = _run_critic_pass_with_meta(
+                    critic_source_text, slice_note, critic_fn
+                )
+                pass_usages.append(slice_usage)
+                if slice_source == "exhausted_no_fallback":
+                    partial_exhausted = True
+                    critic_exhausted_no_fallback = True
+                    break
+                completed_slices += 1
+                collected_findings.extend(slice_findings)
+            raw_findings_before_dedup = len(collected_findings)
+            raw_critic_findings = _merge_dedup_critic_findings(collected_findings)
+            critic_split_report = {
+                "enabled": bool(enable_long_doc_split_critic),
+                "triggered": True,
+                "trigger_reason": split_trigger_reason,
+                "max_slices": target_max_slices,
+                "min_source_bytes": int(long_doc_split_min_source_bytes),
+                "min_source_bytes_2slice": int(long_note_split_min_source_bytes),
+                "min_note_chars_2slice": int(long_note_split_min_note_chars),
+                "min_note_chars_2slice_standalone": int(long_note_split_standalone_min_chars),
+                "source_bytes": source_bytes,
+                "note_chars": note_chars,
+                "slice_count": len(slices),
+                "slice_chars": [len(s) for s in slices],
+                "completed_slices": completed_slices,
+                "partial_exhausted": partial_exhausted,
+                "raw_findings_before_dedup": raw_findings_before_dedup,
+                "raw_findings_after_dedup": len(raw_critic_findings),
+            }
+        else:
+            raw_critic_findings, critic_usage, single_source = _run_critic_pass_with_meta(
+                critic_source_text, note, critic_fn
+            )
+            pass_usages.append(critic_usage)
+            if single_source == "exhausted_no_fallback":
+                partial_exhausted = True
+                critic_exhausted_no_fallback = True
+            else:
+                completed_slices = 1
+            raw_findings_before_dedup = len(raw_critic_findings)
+            if enable_grounded_critic_filter or enable_long_doc_split_critic:
+                fallback_reason = (
+                    f"{split_trigger_reason}_single_slice_fallback"
+                    if split_triggered
+                    else "none"
+                )
+                critic_split_report = {
+                    "enabled": split_enabled,
+                    "triggered": False,
+                    "trigger_reason": fallback_reason,
+                    "max_slices": target_max_slices,
+                    "min_source_bytes": int(long_doc_split_min_source_bytes),
+                    "min_source_bytes_2slice": int(long_note_split_min_source_bytes),
+                    "min_note_chars_2slice": int(long_note_split_min_note_chars),
+                    "min_note_chars_2slice_standalone": int(long_note_split_standalone_min_chars),
+                    "source_bytes": source_bytes,
+                    "note_chars": note_chars,
+                    "slice_count": 1,
+                    "slice_chars": [note_chars],
+                    "completed_slices": completed_slices,
+                    "partial_exhausted": partial_exhausted,
+                    "raw_findings_before_dedup": raw_findings_before_dedup,
+                    "raw_findings_after_dedup": len(raw_critic_findings),
+                }
+        critic_findings_for_copy_report = list(raw_critic_findings)
+        if enable_grounded_critic_filter:
+            grounding_filter_report = filter_grounded_critic_findings(
+                transcript,
+                note,
+                raw_critic_findings,
+                writer_source_sha256=writer_source_sha256,
+                critic_source_sha256=critic_source_sha256,
+            )
+            verified_ungrounded_findings = [
+                dict(item) for item in grounding_filter_report["verified_ungrounded"]
+            ]
+            verified_uncertain_findings = [
+                dict(item) for item in grounding_filter_report["verified_uncertain"]
+            ]
+            rejected_critic_findings = [
+                dict(item) for item in grounding_filter_report["rejected_unverified"]
+            ]
+            # Stage 2 ④: 오직 검증된 verified_ungrounded만 수리 트리거 및 verified 판정에 반영
+            critic_findings = [dict(item) for item in verified_ungrounded_findings]
+        else:
+            critic_findings = [
+                cf for cf in raw_critic_findings if _is_source_fidelity_critic_finding(cf)
+            ]
         passes_run.append("critic")
-        pass_usages.append(critic_usage)
         critic_findings_count = len(critic_findings)
 
+    advisory_uncertain_findings: list[dict[str, Any]] = [
+        dict(item)
+        for item in verified_uncertain_findings
+        if str(item.get("defect_type") or "").strip().lower() in _CORE_UNCERTAIN_DEFECT_TYPES
+    ]
+    dense_uncertain_repair_triggered = (
+        enable_grounded_critic_filter
+        and (not critic_exhausted_no_fallback)
+        and len(verified_ungrounded_findings) == 0
+        and len(verified_uncertain_findings) >= _DENSE_UNCERTAIN_MIN_TOTAL
+        and len(advisory_uncertain_findings) >= _DENSE_UNCERTAIN_MIN_CORE
+    )
+    needs_dense_uncertain_repair = dense_uncertain_repair_triggered
+
     findings = [*gate_result.findings, *contract_findings]
-    verified = not _repair_findings_trigger(findings, critic_findings)
+    verified = (
+        (not critic_exhausted_no_fallback)
+        and (not _repair_findings_trigger(findings, critic_findings))
+        and (not needs_dense_uncertain_repair)
+    )
 
     remaining_budget = repair_budget
     critic_repair_attempted_count = 0
+    advisory_repair_attempted_count = 0
+    pending_advisory_findings = list(advisory_uncertain_findings)
+    post_repair_residual_findings: list[dict[str, Any]] = []
+    repair_skipped_reason: str | None = None
     # round-35 §E — 회차마다 무엇이 남았는지 기록한다. 이게 없으면 "예산을 늘리면
     # 수렴하는가"를 물을 수가 없다 — 지금까지는 마지막 상태만 남고 과정이 버려졌다.
     repair_iterations: list[dict[str, object]] = []
-    while not verified and remaining_budget > 0:
+    active_repair_generate_fn = repair_generate_fn or generate_fn
+    while not verified and remaining_budget > 0 and not critic_exhausted_no_fallback:
+        repair_check_critic_findings = (
+            critic_findings if critic_findings else pending_advisory_findings
+        )
+        if can_run_repair_fn is not None and not can_run_repair_fn(
+            findings, repair_check_critic_findings
+        ):
+            repair_skipped_reason = "quota_exhausted"
+            break
         _repair_started = time.monotonic()
         _findings_before = sorted({f.kind for f in findings})
         note, repair_usage = _run_repair_pass(
-            transcript, note, findings, critic_findings, generate_fn,
+            transcript,
+            note,
+            findings,
+            critic_findings,
+            active_repair_generate_fn,
             prompts_dir=prompts_dir,
             source_contract_prompt=source_contract_prompt,
+            advisory_critic_findings=pending_advisory_findings,
         )
         passes_run.append("repair")
         pass_usages.append(repair_usage)
         remaining_budget -= 1
 
         repaired_note, repaired_densities = extract_source_block_densities(note)
+        repaired_note, repaired_stt_normalizations = extract_stt_normalizations(repaired_note)
         note = repaired_note
+        if repaired_stt_normalizations:
+            stt_normalizations = _merge_stt_normalizations(
+                stt_normalizations, repaired_stt_normalizations
+            )
         if repaired_densities:
             if source_block_densities and repaired_densities != source_block_densities:
                 raise HarnessError("repair가 source-block-density 판정을 바꿨습니다")
@@ -2103,6 +4005,8 @@ def run_harness(
             enforce_topic_sections=enforce_topic_sections,
             structure_profile=structure_profile,
             timeline_source=timeline_source,
+            primary_source_text=primary_source_text,
+            enumeration_source_text=enumeration_source_text,
         )
         passes_run.append("gate")
         note = gate_result.note
@@ -2110,7 +4014,28 @@ def run_harness(
         gate_result.meta["source_contract_omissions"] = [
             finding.detail for finding in contract_findings
         ]
-        findings = [*gate_result.findings, *contract_findings]
+        post_repair_residual_findings = (
+            detect_post_repair_residual_claims(
+                transcript,
+                note,
+                verified_ungrounded_findings,
+            )
+            if verified_ungrounded_findings
+            else []
+        )
+        residual_gate_findings = [
+            Finding(
+                kind="post_repair_residual",
+                detail=(
+                    f"[{item['section_kind']} L{item['line']}] "
+                    f"{item['match_kind']}: {item['target']} — "
+                    "지적된 원문 미존재 표기·주장이 수리 후에도 잔존합니다"
+                ),
+                context=str(item.get("excerpt") or ""),
+            )
+            for item in post_repair_residual_findings
+        ]
+        findings = [*gate_result.findings, *contract_findings, *residual_gate_findings]
 
         # repair는 1회만 신뢰하고 critic은 재실행하지 않는다(모듈 docstring
         # "Critic 재실행 없음") — 게이트 트리거만으로 재판정한다. critic
@@ -2119,13 +4044,18 @@ def run_harness(
         # (G5 silent-failure P1: 검증 없는 성공 신호 위장 방지).
         if critic_findings:
             critic_repair_attempted_count = len(critic_findings)
+        if pending_advisory_findings:
+            advisory_repair_attempted_count = len(pending_advisory_findings)
         critic_findings = []
+        pending_advisory_findings = []
+        needs_dense_uncertain_repair = False
         verified = not _repair_findings_trigger(findings, critic_findings)
         repair_iterations.append({
             "iteration": len(repair_iterations) + 1,
             "before": _findings_before,
             "after": sorted({f.kind for f in findings}),
             "after_detail": [f"{f.kind}: {f.detail[:120]}" for f in findings],
+            "post_repair_residual_count": len(post_repair_residual_findings),
             "verified": verified,
             "seconds": round(time.monotonic() - _repair_started, 1),
         })
@@ -2135,6 +4065,11 @@ def run_harness(
     meta: dict[str, object] = dict(gate_result.meta)
     meta["grounding_flags"] = critic_findings_count
     meta["grounding_repair_attempted"] = critic_repair_attempted_count
+    meta["grounding_advisory_repair_attempted"] = advisory_repair_attempted_count
+    meta["advisory_repair_findings_count"] = len(advisory_uncertain_findings)
+    meta["dense_uncertain_repair_triggered"] = dense_uncertain_repair_triggered
+    meta["post_repair_residual_findings"] = post_repair_residual_findings
+    meta["post_repair_residual_count"] = len(post_repair_residual_findings)
     # round-33-H1: repair를 돌리지 않는 경로(전사)에서도 critic이 지적한 문장을
     # 버리지 않고 진단으로 남긴다.
     meta["critic_findings"] = list(critic_findings_for_copy_report)
@@ -2146,7 +4081,19 @@ def run_harness(
     # plan을 돌리지 않은 경로(initial_note 등)에서는 None.
     meta["plan_topics"] = list(plan_topics) if plan_topics is not None else None
     meta["source_block_densities"] = source_block_densities
+    meta["stt_normalizations"] = list(stt_normalizations)
     meta["repair_iterations"] = repair_iterations
+    meta["writer_source_sha256"] = writer_source_sha256
+    meta["critic_source_sha256"] = critic_source_sha256
+    if grounding_filter_report is not None:
+        meta["critic_grounding_filter"] = grounding_filter_report
+        meta["verified_ungrounded_findings"] = verified_ungrounded_findings
+        meta["verified_uncertain_findings"] = verified_uncertain_findings
+        meta["rejected_critic_findings"] = rejected_critic_findings
+    if critic_split_report is not None:
+        meta["critic_split"] = critic_split_report
+    if repair_skipped_reason is not None:
+        meta["repair_skipped_reason"] = repair_skipped_reason
     copy_report = (
         report_copy_quality(
             transcript,
@@ -2264,7 +4211,10 @@ def make_generate_fn(client: object) -> Callable[..., dict]:
 
 
 def make_free_critic_fn(
-    client: object, prompts_dir: Path = DEFAULT_PROMPTS_DIR
+    client: object,
+    prompts_dir: Path = DEFAULT_PROMPTS_DIR,
+    *,
+    max_attempts: int = 4,
 ) -> Callable[[str, str], dict]:
     """V2(무료 비판)용 — critic.md를 system prompt로, 전사+노트를 user
     메시지로 보내 findings JSON을 파싱한다. 무료 critic의 일시적인 형식 편차는
@@ -2295,8 +4245,8 @@ def make_free_critic_fn(
         user_message = f"{transcript}\n\n---\n\n[노트]\n{note}"
         errors: list[str] = []
         last_error: Exception | None = None
-        max_attempts = 4
-        for attempt in range(1, max_attempts + 1):
+        effective_max_attempts = max(1, int(max_attempts))
+        for attempt in range(1, effective_max_attempts + 1):
             response = client.generate(user_message, system_prompt=system_prompt, stream=True)
             if response.get("truncated_suspected"):
                 raise TruncationSuspectedError(
@@ -2312,24 +4262,26 @@ def make_free_critic_fn(
                         f"critic JSON 형상이 계약과 다릅니다(dict+findings 리스트 필요): "
                         f"{type(parsed).__name__}"
                     )
+                validated_findings = _validate_free_critic_findings(parsed.get("findings"))
             except (json.JSONDecodeError, ValueError) as exc:
                 last_error = exc
                 errors.append(f"시도 {attempt}: {exc}")
                 logger.warning(
                     "critic 패스 JSON 파싱/형상 실패(시도 %d/%d): %s",
                     attempt,
-                    max_attempts,
+                    effective_max_attempts,
                     exc,
                 )
                 continue
             return {
-                "findings": parsed.get("findings", []),
+                "findings": validated_findings,
                 "usage": response.get("usage"),
                 "source": response.get("route_source") or "free:nvidia_nim:deepseek-ai/deepseek-v4-pro",
                 # FIX-B1: raw 응답의 model_reported를 보존해 note_pipe의
                 # 캡처 래퍼(_wrap_critic_fn_capturing_model_reported)가
                 # 실제로 값을 읽을 수 있게 한다.
                 "model_reported": response.get("model_reported"),
+                "finish_reason": response.get("finish_reason"),
                 # round-34 provenance: free critic 응답을 재조립할 때 실제 route를
                 # 버리지 않는다. note_pipe가 생성·critic 전체 응답의 실제
                 # provider/model을 정직하게 집계한다.
@@ -2341,7 +4293,7 @@ def make_free_critic_fn(
                 "role": response.get("role") or "critic",
             }
         raise HarnessError(
-            f"critic 패스 JSON 파싱이 재시도({max_attempts - 1}회) 후에도 실패했습니다: "
+            f"critic 패스 JSON 파싱이 재시도({effective_max_attempts - 1}회) 후에도 실패했습니다: "
             + " / ".join(errors)
         ) from last_error
 

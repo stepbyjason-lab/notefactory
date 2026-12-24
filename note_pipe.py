@@ -40,7 +40,7 @@ sipher를 subprocess로 호출하지 않는다. sipher 실행은 셸 파이프 �
 중 하나로 구동한다:
 
 - `--profile default`(기본값) = V2 구성: plan → synthesis → 게이트 →
-  무료 비판(deepseek) → 조건부 수리.
+  무료 비판(`FALLBACK_CHAINS["critic_free_pool"]` 첫 후보) → 조건부 수리.
 - `--profile light` = V0+G 구성: 단일 synthesis → 게이트 → 조건부 수리.
 
 generate_fn/critic_fn은 `note_harness.make_generate_fn`/`make_free_critic_fn`
@@ -48,9 +48,11 @@ generate_fn/critic_fn은 `note_harness.make_generate_fn`/`make_free_critic_fn`
 duck-type 파라미터로만 받으므로 note_harness.py는 free_llm을 임포트하지
 않는다(모델-무관 경계 유지).
 
-기본 엔진은 `nvidia_nim` / `deepseek-ai/deepseek-v4-pro`(round-02 PASS
-모델)이며 `--provider`/`--model`로 오버라이드 가능하다 — 모델 ID는
-호출자(이 스크립트) 책임이고 `free_llm.py`는 generic 클라이언트로 유지한다.
+초기 기본 엔진이던 `nvidia_nim` / `deepseek-ai/deepseek-v4-pro`(round-02,
+2026-08-12 NIM HTTP 410 종료)는 `FALLBACK_CHAINS`(`WRITER_CANDIDATES`·
+`CRITIC_CANDIDATES` 첫 항목, `D-12`)로 대체됐으며 `--provider`/`--model`로
+오버라이드 가능하다 — 모델 ID는 호출자(이 스크립트) 책임이고 `free_llm.py`는
+generic 클라이언트로 유지한다.
 
 provider 설정 구성 전략: 이 스크립트가 결정한 provider/model에서 시작하는
 확정 route suffix를 `FreeLLMClient`에 전달한다. `.env.local`은 여러 provider의
@@ -93,18 +95,69 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from note_run_record import (  # noqa: E402
+    get_runs_dir,
+    is_vault_note_path,
+    write_failed_run_record,
+    write_run_record,
+)
+from note_quota import (  # noqa: E402
+    CriticRouteSlot,
+    HIGH_QUALITY_EXHAUSTED_PROMPT,
+    HighQualityConfigError,
+    HighQualityQuotaExhaustedError,
+    QuotaStore,
+    is_rate_limited_exception,
+    load_high_quality_config,
+    load_high_quality_critic_slots,
+)
+from subscription_mode import (  # noqa: E402
+    DEFAULT_SUBSCRIPTION_CRITIC_POLICY,
+    DEFAULT_SUBSCRIPTION_MODEL,
+    DEFAULT_SUBSCRIPTION_VENDOR,
+    VALID_SUBSCRIPTION_CRITIC_POLICIES,
+    AgCascadeInputTruncatedError,
+    SubscriptionApproval,
+    SubscriptionApprovalRequiredError,
+    SubscriptionContextLimitExceededError,
+    SubscriptionInputTooLargeError,
+    SubscriptionMaxNotesExceededError,
+    SubscriptionModeError,
+    SubscriptionModelBlockedError,
+    SubscriptionModelSpec,
+    SubscriptionUsageUnavailableError,
+    build_codex_luna_m5_m6_polish_prompt,
+    build_deterministic_m6_audit_hints,
+    build_usage_comparison,
+    call_ag_cascade_rpc,
+    check_subscription_context_limit,
+    check_subscription_input_limit,
+    compose_subscription_brief_text,
+    estimate_subscription_run,
+    fetch_subscription_vendor_usage,
+    format_codex_luna_m5_m6_sheet,
+    format_subscription_estimate,
+    format_usage_comparison,
+    require_subscription_mode_unlocked,
+    resolve_subscription_model,
+    sanitize_prompt_boilerplate_leaks,
+    validate_subscription_approval,
+)
+
 from free_llm import (  # noqa: E402
     AllProvidersFailedError,
     FreeLLMClient,
     NoActiveProviderError,
+    ProviderCallError,
     RetryPolicy,
     StreamingUnavailableError,
     find_dispatch,
@@ -115,6 +168,8 @@ from note_harness import (  # noqa: E402
     HarnessError,
     HarnessResult,
     TruncationSuspectedError,
+    _VALID_CRITIC_LENSES,
+    _normalize_critic_lens,
     load_prompt,
     make_free_critic_fn,
     make_generate_fn,
@@ -129,17 +184,22 @@ from note_regroup import (  # noqa: E402
     strip_process_traces,
 )
 from note_validate import (  # noqa: E402
+    Finding,
     blocking_findings,
     check_inflation_ratio,
     check_number_qualifiers,
+    should_preserve_cardnews_ocr,
 )
 from long_material import (  # noqa: E402
+    LongMaterialPlanError,
     LongMaterialPreparation,
+    PreservedRange,
     copy_with_writer_source,
     is_long_material_candidate,
     load_cached,
     render_markers as render_long_material_markers,
     source_items_from_sipher,
+    verify_preserved_spans,
     writer_source_items,
 )
 from tools.vendor_usage import (  # noqa: E402
@@ -167,24 +227,25 @@ DEFAULT_PROVIDER = "gemini"
 # 2026-08-13: gray zone(800~2200자)과 전사 경로의 기본 작가. 밴드마다 다른 작가를
 # 두면 장애 대응 지점이 늘어나므로 하나로 통일한다.
 #
-# 2026-09-04: 3.6 → 3.8. AI Studio 실측표와 429 quotaValue가 일치했고
-# 3.6·3.7·3.8이 모두 RPM 5 / TPM 250K / RPD 20으로 **한도가 같다**. 한도가 같으면
-# 성능이 나은 최신을 쓰지 않을 이유가 없다.
+# 2026-09-04: 3.6 → 3.8(RPM 5 / TPM 250K / RPD 20 동일 한도).
+# 정정(현행 D-12): 아래 초기 상수값은 모듈 로드 시 하단 `FALLBACK_CHAINS["writer_free_pool"]`
+# (`WRITER_CANDIDATES`, 미설정 시 `DEFAULT_WRITER_ENTRIES[0]`) 첫 항목으로 덮어써진다.
 DEFAULT_MODEL = "gemini-3.8-flash"
 
-# critic 기본값 — 2026-09-05 주입 검체 실측으로 확정한다.
+# critic 기본값 — 2026-09-05 주입 검체 실측 기록 및 현행 FALLBACK_CHAINS 연동.
 #
 # 8/24에 만점을 받은 stepfun-ai/step-3.7-flash를 고정 critic으로 정했는데 하루 뒤
 # 8/28에 EOL됐고, 그 위에서 돌던 8/30 자동 벤치가 r2~r8까지 전부 중단됐다. 특정
-# 모델을 못박는 것 자체가 위험이라 route가 안정된 Gemini API로 옮긴다.
+# 모델을 못박는 것 자체가 위험이라 route가 유지되는 Gemini API 후보 풀로 옮겼다.
 #
-# 같은 검체(창작 5건 주입)로 재측정한 결과:
+# 같은 검체(창작 5건 주입) 초기 실측(파서 보정 전):
 #   gemini-3.1-flash-lite   2.7초  5/5 검출  오탐 0  환각 0
 #   gemini-3.5-flash-lite   2.8초  5/5 검출  오탐 0  환각 0
-#   gemma-4-31b-it          실패 — critic JSON을 재시도 후에도 못 냈다
+#   gemma-4-31b-it          초기 JSON 파싱 실패 → 같은 날 87fc7ca(`extract_json_object`)
+#                           파서 보정 후 5/5 검출·오탐 0·환각 0 통과 확정
 #
-# 3.1 flash-lite는 실제 critic 부하(9,051자)에서도 3.5초였다. 같은 입력에
-# gemma는 43.9초로 12배 느렸다. RPD도 500으로 Flash(20)보다 25배 넉넉하다.
+# 정정(현행 D-12): 아래 초기 상수값은 하단 `FALLBACK_CHAINS["critic_free_pool"]`
+# (`CRITIC_CANDIDATES`, 미설정 시 `DEFAULT_CRITIC_ENTRIES[0]`) 첫 항목으로 덮어써진다.
 DEFAULT_CRITIC_PROVIDER = "gemini"
 DEFAULT_CRITIC_MODEL = "gemini-3.1-flash-lite"
 
@@ -217,19 +278,21 @@ TEXT_POST_DENSE_MIN_CHARS = 2200
 # 종결 시점 실측: sparse 파이프라인 4.2초 · coverage 0.968 · 창작 0.
 SPARSE_TEXT_POST_PROVIDER = "gemini"
 # 2026-09-04 실측: 3.6·3.7·3.8이 RPM 5 / TPM 250K / RPD 20으로 한도가 같다.
+# 정정(현행 D-12): 하단에서 `FALLBACK_CHAINS["writer_free_pool"]` 첫 항목으로 덮어써진다.
 SPARSE_TEXT_POST_MODEL = "gemini-3.8-flash"
 
 DENSE_TEXT_POST_PROVIDER = "gemini"
-# 2026-08-13: 전 밴드 작가를 `gemini-2.5-flash`로 통일한다. 후보 셋을 같은 dense 소스·
-# 같은 critic(gemma)으로 파이프라인 전체에 태워 재보니 **창작은 전부 0**이었고 coverage
-# 폭이 0.069(gemini 0.901 · m3 0.955 · luna 0.886)였는데, 이는 생성 변동폭 0.069와
-# 같은 크기라 **품질로는 우열을 말할 수 없다**. 반면 속도는 격차가 분명했다 —
-# gemini 15초 · m3 151초 · luna 208초. 품질이 구분되지 않으면 남는 축으로 정한다.
+# 2026-08-13(역사적 기록): 전 밴드 작가를 단일 체인으로 통일할 당시 후보 셋(gemini·m3·luna)을
+# 같은 dense 소스·같은 critic(gemma)으로 파이프라인 전체에 태워 재보니 **창작은 전부 0**이었고
+# coverage 폭이 0.069(gemini 0.901 · m3 0.955 · luna 0.886, 생성 변동폭 0.069와 동급),
+# 속도는 gemini 15초 · m3 151초 · luna 208초였다.
 #
-# 이 자리를 거쳐간 NIM 모델들이 차례로 죽었다: `deepseek-r1`(2026-07 카탈로그 제거) →
+# 이 자리를 거쳐간 NIM 모델들이 차례로 종료됐다: `deepseek-r1`(2026-07 카탈로그 제거) →
 # `deepseek-v4-flash`(08-07 EOL) → `deepseek-v4-pro`(08-12 410 Gone) →
-# `deepseek-v4-flash-0731`(08-12 무응답). 넉 달에 네 번이다. 그래서 이제 단일 모델에
-# 매달지 않고 NoteFactory의 확정 route chain이 gemini → m3 → luna로 받는다.
+# `deepseek-v4-flash-0731`(08-12 무응답).
+# 정정(현행 D-11·D-12): 구 `gemini → m3 → luna` 자동 유료 꼬리는 폐지됐고, 하단에서
+# `FALLBACK_CHAINS["writer_free_pool"]`(`WRITER_CANDIDATES`) 첫 항목으로 덮어써지며
+# 유료 폴백은 `--allow-paid-fallback` 명시 opt-in 시에만 무료 풀 소진 뒤에 붙는다.
 DENSE_TEXT_POST_MODEL = "gemini-3.8-flash"
 
 # env candidate 리스트는 Sipher와 같은 provider:model 콤마 형식이다. 환경 파일에서
@@ -420,7 +483,11 @@ COLLECTION_STATUS_MESSAGES: dict[str, str] = {
 }
 
 _COLLECTION_STATUS_HEADING = "[수집 상태]"
-_COLLECTION_STATUS_NOTICE = "※ 이 구역은 원문이 아니라 수집 도구가 보고한 상태다."
+_COLLECTION_STATUS_NOTICE = (
+    "※ 수집 메타 정본은 .run.json이다. 이 구역은 원문이 아니며 노트에 "
+    "'수집 도구가 보고한 상태' 문구·내부 상태값(enum)을 재서술하거나 별도 "
+    "'## 수집 상태' 섹션을 만들지 말 것. 독자 필수 한계만 맨 끝 1줄(> 참고: ...)로 적는다."
+)
 _MAX_STATUS_COUNT = 10_000
 
 _OCR_LABEL_VOCAB = frozenset(
@@ -553,6 +620,10 @@ LONG_FORM_TIMEOUT_SECONDS = 600.0
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 
 _VALID_PROFILES = ("default", "light")
+_VALID_GENERATION_MODES = ("standard", "high_quality", "subscription")
+EXIT_CODE_HIGH_QUALITY_QUOTA_EXHAUSTED = 4
+EXIT_CODE_RECOLLECT_REQUIRED = 5
+_RECOLLECT_COLLECTION_VALUES = frozenset({"challenge", "failed"})
 
 # 주의: 이 문자열은 argparse description에 들어가 --help 시 콘솔 인코딩으로 직접
 # write된다. Windows 기본 콘솔(cp949)에서 이모지/특수문자는 UnicodeEncodeError로
@@ -577,6 +648,23 @@ class NoSynthesisSourceNotice(Exception):
     오류(2)와 구별되는 종료 코드 3으로 끝낸다. `NotePipeError`의 하위가 아니다 —
     그 계열을 잡는 실패 처리에 섞이지 않게 한다.
     """
+
+
+class RecollectRequiredNotice(Exception):
+    """수집 상태가 `challenge` 또는 `failed`인 입력 — 노트를 만들지 않고 재수집 목록으로 보낸다."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reasons: tuple[str, ...] = (),
+        source_url: str = "",
+        recollect_path: Path | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reasons = reasons
+        self.source_url = source_url
+        self.recollect_path = recollect_path
 
 
 class TruncatedNoteError(NotePipeError):
@@ -615,6 +703,463 @@ class InflationDetectedError(NotePipeError):
     UnverifiedNoteError와 동형 처리 — 노트는 검토용으로 이미 기록된 뒤
     raise된다.
     """
+
+
+class HighQualityQuotaDeclinedError(NotePipeError):
+    """고품질 일일 20회 한도 소진 후 일반품질 전환 미승인 또는 비대화형 중단 예외(exit 4)."""
+
+
+class SubscriptionEstimateOnlyNotice(Exception):
+    """`--subscription-estimate-only`로 호출 0회 사전 예상치만 출력하고 정상 종료(exit 0)."""
+
+
+# ---------------------------------------------------------------------------
+# round-42 1-shot 합성 프롬프트 조립기 및 단독 백틱 URL 정규화(T3)
+# ---------------------------------------------------------------------------
+
+_ONE_SHOT_TOPIC_CLAUSE_TRANSCRIPT = (
+    "## 1-shot 내부 주제 전수 점검 (노트 작성 직전 필수 내부 단계 — 개요는 출력하지 않음)\n\n"
+    "별도의 사전 개요(plan) 없이 이 한 번의 작성으로 완성본을 만듭니다. "
+    "본문을 쓰기 전에 내부 사고로 전사의 **처음·중간·끝 전 구간**을 끝까지 훑어 화자가 명시적으로 "
+    "구분해 다룬 핵심 주제·단계·프레임워크·번호 항목·고유 사례·수치·실제 타임스탬프를 중간 생략 없이 "
+    "빠짐없이 포착해 구조화하십시오.\n"
+    "1. **전 구간(초반·중반·후반) 균등 밀도 및 장문 과압축 금지**: 전사 분량이 긴 장시간 강의·세미나·"
+    "웨비나일 때 전체 출력을 짧은 요약본 크기로 임의 압축하지 말고, 전사의 초반(배경·문제의식·방법론 개요)·"
+    "중반(실전 절차·사례/인터뷰·비교 논증)·후반(심화 운영·질의응답·과정/안내) 세 구간을 각각 독립 점검하여 "
+    "중·후반부 서술 밀도가 초반보다 급감하지 않게 작성하십시오.\n"
+    "2. **전후 대비 수치·격차·비용/단가 배수 완비 및 비교 경계 엄수**: 화자의 배경 서사나 기존 방식 대비 개선점을 적을 때 "
+    "결론만 적지 말고, 이전 시행착오·누적 손실/투자 비용, 기존 작업 시간·납기·외주 단가 대비 단축된 시간·"
+    "납기·단가·수익 배수 격차, 부가 옵션별 추가 과금 기준을 전사에 나온 구체 수치와 함께 보존하십시오. "
+    "세부 작업 단가·소요·옵션 예시가 여럿 열거될 때 대표 1건만 뽑아 축약하지 말고 열거된 구체 사례·수치를 "
+    "빠짐없이 보존하며, 비교·경계 표현(`초과/넘으면` ≠ `이상`, `미만` ≠ `이하`)을 임의로 완화·변경하지 마십시오.\n"
+    "3. **사례·인터뷰 및 플랫폼/자산 비교 논증 보존**: 사례자·수강생 인터뷰나 성과 사례가 등장하면 기간·"
+    "매출뿐 아니라 전환율/성공률(%), 일일/주간 투입 시간, 특정 홍보 채널 운영·미운영 여부 같은 성립 조건을 "
+    "함께 적고, 외부 플랫폼 종속 위험(계정 정지·폐쇄 등) 대 자체 자산의 지속성·재활용성이나 경쟁 도구 간 "
+    "장단점, 고객의 사후 유지관리 난이도에서 비롯되는 플랫폼 전환 수요·설득 논리, 내부 전문 인력을 보유한 기업의 "
+    "외부 의뢰 이유(시간·편의·기회비용), AI·도구별 코드·산출물 호환성 차이처럼 독립된 비교 논증을 누락 없이 보존하십시오.\n"
+    "4. **장시간 Q&A의 실무 운영·계약·확장·정산 조건 및 진입 장벽 FAQ 전수 구조화**: 후반부 질의응답(Q&A)이 길게 이어질 때 "
+    "몇 줄로 뭉개지 말고, Q&A에서 제시된 실질 운영 기준 — ① 기간당 적정 처리 건수, 실작업 소요 기간 대 "
+    "고객 안내 납기(여유 버퍼), 급행 처리 및 물량 과다 시 단가 조절 기준, ② 계약·결제 조건(선불/분할 기준선), "
+    "비타겟 요구 거절 및 수정·클레임 조율 원칙, 장애/오류 이력, ③ 외부 재외주/하청 시 수주액·외주비·차익 "
+    "분배 구조 및 초기 분야 선택→전문화 전략, ④ 수수료 절감용 외부 직접 채널 유도 구조와 도구/플랫폼 요금제·"
+    "무료 체험 기간·기본 제공 기능 대비·전문가 계정 혜택·소유권 이전 후 관리 권한·파트너 리워드/수수료율 세부 조건, "
+    "⑤ **초보자 진입 장벽 FAQ**(기존 유사 작업 대비 구조적·레이아웃 차이, 최소 PC 조작·기본 장비 수준, "
+    "주 고객층·연령대와의 소통·세대 공감 우위, 본업 병행자의 일일 투입 시간 기준, 초기 진입 난이도 판단 기준) — "
+    "을 주제별로 빠짐없이 구조화하십시오.\n"
+    "5. **안내·혜택·자료의 제공 조건 및 무료/유료 귀속 경계 엄수**: 후반부 과정·커뮤니티·제공 자료 안내를 "
+    "정리할 때는 채널 성장 지표(게시물 수 대비 도달·팔로워 등), 자료 배포 방식(일괄 제공 vs 주차·진도별 "
+    "순차 배포), 전용 커뮤니티 유무를 정확히 적고, 특히 **무료 참여·완주 혜택과 유료 과정 전용 혜택을 절대 "
+    "뒤섞지 말고** 전사에서 말한 귀속 대상을 엄격히 구분하십시오. 본문뿐 아니라 `## 한계`·`미확인 사항` 절에 "
+    "미공개 항목을 적을 때도 무료 참여·완주 혜택과 유료 과정 전용 혜택의 귀속을 명확히 분리하고 `무료`/`유료` "
+    "한정어를 생략하지 마십시오(인사말·단순 호응 유도 잡담만 제외).\n"
+    "6. **STT 불확실 수치 임의 변환·모호 지시어 단정·허위 접두 금지**: STT 오류로 기호·숫자·배수가 "
+    "부자연스럽거나 불확실한 수치를 AI가 임의로 다른 숫자·범위로 추정 변환해 본문 대표 수치로 적지 마십시오"
+    "(괄호 원문 표기를 병기해 본문 수치를 바꾸는 편법도 금지하며, 원문 표기 그대로 인용하거나 한계 절에만 "
+    "미확인 원표기로 기재하십시오). 또한 모호한 지시어를 원문에 없는 기준 시점·대상으로 단정하거나 원문에 없는 "
+    "브랜드·플랫폼 접두를 덧붙이지 마십시오.\n"
+    "7. **2단 STT 정규화(숫자·수량·배수 임의 변환 절대 금지)**: ① 제목·설명란·문맥으로 확정되는 고유명사·"
+    "기술 용어·STT 오인식은 병기·하단 목록 나열 없이 바로 표준 표기로 교정하고, 교정한 표기 짝만 출력 맨 끝 "
+    "한 줄 `<!-- stt-normalizations: [{\"raw\":\"오기\",\"normalized\":\"표준어\"}] -->` 주석으로 기록하십시오"
+    "(파이프라인이 본문에서 제거해 `.run.json`으로 이관; 없으면 생략). ② 불확실한 표기만 첫 등장 1회에 "
+    "`표준어(전사 표기: 오기)`로 병기하십시오.\n"
+    "8. **수집 메타 분리 및 한계 1줄 원칙**: 수집 메타 정본은 `.run.json`이므로 노트에 "
+    "`수집 도구가 보고한 상태` 메타 문구·내부 enum 재서술 및 별도 `## 수집 상태` 섹션 작성을 금지하고, "
+    "독자 필수 한계만 노트 맨 끝 1줄(`> 참고: ...`)로 적으십시오.\n"
+    "9. **UI 덤프 절 금지 및 복사용 자료 보존**: 화면 캡처의 버튼·메뉴·탭·내비게이션 글자를 그대로 "
+    "옮긴 절(예: `## OCR 원문 표기(설명 없음)` 등 UI 덤프 절)을 만들지 말고, 본문 이해에 필요한 핵심 "
+    "문구만 도구 설명 1줄로 녹이십시오. 단, 사용자가 복사해 쓸 프롬프트·템플릿·코드·명령어는 반드시 "
+    "원문 그대로 남기십시오.\n"
+    "- 내부 개요 자체는 출력하지 말고 완성된 노트 마크다운만 출력하십시오."
+)
+
+_ONE_SHOT_TOPIC_CLAUSE_TEXT_POST = (
+    "## 1-shot 내부 주제 전수 점검 (노트 작성 직전 필수 내부 단계 — 개요는 출력하지 않음)\n\n"
+    "별도의 사전 개요(plan)나 사후 재작성(repair) 단계 없이 이 한 번의 작성으로 완성본을 만듭니다. "
+    "본문을 쓰기 전에 내부 사고로 최고 등급 원저자 설명 블록(`[본문]`·`[원저자 연속글]`·`[원저자 댓글]`, "
+    "또는 본문이 안내 한 줄뿐일 때의 원글 핵심 `[OCR 텍스트]`)의 앞·중간·끝 전 구간에 등장하는 핵심 주제·"
+    "단계·고유 사례·수치·복사용 프롬프트/템플릿·URL을 중간 생략 없이 빠짐없이 포착해 구조화하십시오.\n"
+    "- `## 원문 프롬프트/템플릿` 등 복사용 자료 섹션은 실제 복사해 실행할 프롬프트·템플릿·코드·명령어가 "
+    "있을 때만 만들고, 사이트 내비게이션·메뉴·일반 설명 산문은 통복사하지 마십시오.\n"
+    "- URL이 아닌 bare filename(`eslint.config.js` 등)은 `## 링크와 원문 설명` 섹션에 넣지 마십시오.\n"
+    "- 문맥으로 확정되는 고유명사·기술 용어·OCR/전사 오인식은 바로 표준 표기로 교정하고 맨 끝 한 줄 "
+    "`<!-- stt-normalizations: [{\"raw\":\"오기\",\"normalized\":\"표준어\"}] -->` 주석으로 기록하십시오"
+    "(숫자·수량·배수 임의 변환 절대 금지; 불확실한 표기만 1회 `표준어(원문 표기: 오기)` 병기).\n"
+    "- 수집 메타 정본은 `.run.json`이므로 노트에 `수집 도구가 보고한 상태` 메타 문구·내부 enum 재서술 및 "
+    "별도 `## 수집 상태` 섹션 작성을 금지하고, 독자 필수 한계만 노트 맨 끝 1줄(`> 참고: ...`)로 적으십시오.\n"
+    "- 평면 라벨 나열·설명 없는 UI 화면 OCR 파편·피인용 블록 단편은 주요 주제로 승격하지 마십시오. "
+    "화면 캡처의 버튼·메뉴·탭·내비게이션 글자를 그대로 옮긴 절(예: `## OCR 원문 표기(설명 없음)` 등 "
+    "UI 덤프 절)은 만들지 말고, 본문 이해에 필요한 핵심 문구만 도구 설명 1줄로 녹이되 사용자가 복사해 쓸 "
+    "프롬프트·템플릿·코드·명령어는 반드시 원문 그대로 남기십시오. "
+    "내부 개요 자체는 출력하지 말고 첫 줄 `<!-- source-block-density: ... -->` 주석부터 완성된 노트를 출력하십시오."
+)
+
+_URL_CLICKABLE_CLAUSE = (
+    "## 클릭 가능 URL 표기 규칙\n\n"
+    "`## 링크와 원문 설명` 및 본문에 URL을 적을 때는 절대 인라인 백틱(`` ` ``)이나 코드 블록으로 "
+    "감싸지 말고, 클릭 가능한 평문 URL(https://...) 또는 마크다운 링크([표시 텍스트](https://...)) "
+    "형태로 그대로 적으십시오."
+)
+
+_STANDALONE_BACKTICK_URL_RE = re.compile(r"`(https?://[^\s`<>\"'()\[\]]+)`")
+_CODE_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def build_one_shot_synthesis_prompt(source_kind: str) -> str:
+    """원본 `prompts(/text)/note_synthesis.md`를 수정하지 않고 1-shot 전용 보강 지시를 결합한다."""
+    prompts_dir = resolve_prompts_dir(source_kind)
+    base_prompt = load_prompt("note_synthesis.md", prompts_dir=prompts_dir)
+    topic_clause = (
+        _ONE_SHOT_TOPIC_CLAUSE_TEXT_POST
+        if source_kind == "text_post"
+        else _ONE_SHOT_TOPIC_CLAUSE_TRANSCRIPT
+    )
+    addendum = f"{topic_clause}\n\n{_URL_CLICKABLE_CLAUSE}"
+    marker = "\n# 품질 게이트"
+    idx = base_prompt.find(marker)
+    if idx == -1:
+        return f"{base_prompt.rstrip()}\n\n{addendum}\n"
+    return f"{base_prompt[:idx].rstrip()}\n\n{addendum}\n{base_prompt[idx:]}"
+
+
+def unwrap_standalone_backtick_urls(markdown_text: str) -> str:
+    """코드 펜스 밖에서 단독 URL 전체만 인라인 백틱으로 감싼 표기를 클릭 가능 평문 URL로 해제한다.
+
+    원문 복사용 코드 펜스(```` ``` ```` / `~~~`) 내부는 절대 건드리지 않는다.
+    """
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in markdown_text.splitlines(keepends=True):
+        m = _CODE_FENCE_LINE_RE.match(line)
+        if m:
+            tok = m.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+            elif tok[0] == fence_char and len(tok) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            out_lines.append(line)
+            continue
+        if in_fence:
+            out_lines.append(line)
+        else:
+            out_lines.append(_STANDALONE_BACKTICK_URL_RE.sub(r"\1", line))
+    return "".join(out_lines)
+
+
+def _format_report_only_findings(findings: Sequence[Mapping[str, Any]]) -> str:
+    """비재작성(report_only) 검수 지적 목록을 사용자 출력용으로 포맷한다."""
+    lines = [f"[고품질 검수 알림 — 자동 재작성 안 함 (report_only, {len(findings)}건)]"]
+    for idx, item in enumerate(findings, start=1):
+        claim = str(item.get("claim") or "").strip()
+        verdict = str(item.get("verdict") or "ungrounded").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        lines.append(f'  {idx}. 문장: "{claim}"')
+        lines.append(f"     이유: [{verdict}] {evidence}")
+    return "\n".join(lines)
+
+
+def _format_uncertain_warning_findings(findings: Sequence[Mapping[str, Any]]) -> str:
+    """경계 판정(`verified_uncertain`) 검수 참고 알림을 사용자 출력용으로 포맷한다."""
+    lines = [f"[고품질 검수 참고 알림 — 경계 판정(uncertain), 본문 미수정 ({len(findings)}건)]"]
+    for idx, item in enumerate(findings, start=1):
+        claim = str(item.get("claim") or "").strip()
+        defect_type = str(item.get("defect_type") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        tag = f"uncertain/{defect_type}" if defect_type else "uncertain"
+        lines.append(f'  {idx}. 문장: "{claim}"')
+        lines.append(f"     이유: [{tag}] {evidence}")
+    return "\n".join(lines)
+
+
+def _format_quota_exhausted_repair_findings(findings: Sequence[Mapping[str, Any]]) -> str:
+    """당일 20회 한도 도달로 1회 수리를 생략한 경우 사용자 출력용 경고를 포맷한다."""
+    lines = [
+        f"[고품질 수리 미실행 — 당일 Hydrogen 20회 한도 도달로 1회 수리 생략 (verified=False, {len(findings)}건)]"
+    ]
+    for idx, item in enumerate(findings, start=1):
+        claim = str(item.get("claim") or "").strip()
+        defect_type = str(item.get("defect_type") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        tag = f"ungrounded/{defect_type}" if defect_type else "ungrounded"
+        lines.append(f'  {idx}. 문장: "{claim}"')
+        lines.append(f"     이유: [{tag}] {evidence}")
+    return "\n".join(lines)
+
+
+def _merge_usage_dicts(first: Mapping[str, Any] | None, second: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """두 LLM 응답의 토큰 usage dict를 합산한다."""
+    if not isinstance(first, Mapping) and not isinstance(second, Mapping):
+        return None
+    merged: dict[str, Any] = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        vals = [
+            int(u[key])
+            for u in (first, second)
+            if isinstance(u, Mapping) and isinstance(u.get(key), (int, float))
+        ]
+        if vals:
+            merged[key] = sum(vals)
+    return merged or None
+
+
+def _make_codex_luna_m5_m6_generate_fn(
+    base_generate_fn: Callable[..., dict],
+    *,
+    source_kind: str,
+    source_text: str,
+    content_source_chars: int,
+    m5_m6_state: dict[str, Any],
+    reference_note_b: str | None = None,
+    spec: SubscriptionModelSpec | None = None,
+) -> Callable[..., dict]:
+    """`codex:gpt-6-luna` `M5 + 무료 M6` 2회 쓰기 래퍼.
+
+    - Call 1: 1차 초안 노트 A 생성
+    - 무료 결정적 M6(외부 모델 호출 0회): 원문 미존재 숫자·영문 고유명사 플래그,
+      다수 URL·`git@`·설치 명령어 1:1 원문 행 매핑표, 프롬프트 틀 문구 플래그 산출
+    - Call 2 직전 컨텍스트 상한 검사: 원문+초안+M6 매핑표 결합 브리프가 모델 허용 상한을
+      초과하면 추가 2차 교정 호출 0회로 생략하고(`except SubscriptionContextLimitExceededError`),
+      1차 초안을 사후 정화(`unwrap_standalone_backtick_urls`·`sanitize_prompt_boilerplate_leaks`)해
+      반환 보존하며 `m5_m6_state`에 `writer_call_count=1`·`call2_skipped_reason="context_limit_exceeded"`·`call2_context_limit_error`를 기록한다.
+    - Call 2: 원문(`SOURCE`)을 최종 심판으로 삼아 초안 A + M6 시트를 대조 교정
+    - 사후 결정적 정화: 단독 백틱 URL 해제 + 프롬프트 틀 문구 제거
+    """
+    polish_sys = build_codex_luna_m5_m6_polish_prompt(source_kind)
+
+    def _wrapped(user_message: str, *, system_prompt: str) -> dict:
+        # Call 1: 초안 A 생성
+        resp1 = base_generate_fn(user_message, system_prompt=system_prompt)
+        draft_a = str(resp1.get("text") or "")
+
+        # 무료 결정적 M6 감사(0토큰·외부 호출 0회)
+        m6_hints = build_deterministic_m6_audit_hints(source_text, draft_a)
+        m5_sheet = format_codex_luna_m5_m6_sheet(
+            source_text,
+            draft_a,
+            m6_hints,
+            reference_note_b=reference_note_b,
+        )
+
+        # Call 2: 원문 최종 심판 상호 대조 교정 (호출 직전 결합 브리프 컨텍스트 상한 검사)
+        polish_user = (
+            f"[원문 SOURCE]\n{source_text}\n\n---\n\n"
+            f"[초안 노트 A]\n{draft_a}\n\n---\n\n"
+            f"{m5_sheet}"
+        )
+        polish_brief = compose_subscription_brief_text(polish_sys, polish_user)
+        resolved_spec = spec if spec is not None else resolve_subscription_model("codex", "gpt-6-luna")
+        try:
+            check_subscription_context_limit(
+                resolved_spec.vendor,
+                source_text=polish_user,
+                assembled_brief_text=polish_brief,
+                spec=resolved_spec,
+                content_source_chars=len(polish_user),
+                prior_calls=1,
+            )
+        except SubscriptionContextLimitExceededError as exc:
+            draft_clean = sanitize_prompt_boilerplate_leaks(
+                unwrap_standalone_backtick_urls(draft_a)
+            )
+            m5_m6_state.clear()
+            m5_m6_state.update(
+                {
+                    "enabled": True,
+                    "writer_call_count": 1,
+                    "source_chars": max(len(source_text), int(content_source_chars)),
+                    "m6_flags": m6_hints,
+                    "draft_a_char_count": len(draft_a),
+                    "polished_char_count": len(draft_clean),
+                    "call2_skipped_reason": "context_limit_exceeded",
+                    "call2_context_limit_error": str(exc),
+                }
+            )
+            print(
+                "[구독 모드 M5+M6 2차 교정 생략 — 결합 브리프가 모델 컨텍스트 상한 초과 "
+                "(추가 교정 호출 0회, 1차 초안 보존)]\n"
+                f"  사유: {exc}",
+                file=sys.stderr,
+            )
+            fallback = dict(resp1)
+            fallback["text"] = draft_clean
+            return fallback
+        resp2 = base_generate_fn(polish_user, system_prompt=polish_sys)
+        polished_raw = str(resp2.get("text") or "")
+        polished_clean = sanitize_prompt_boilerplate_leaks(
+            unwrap_standalone_backtick_urls(polished_raw)
+        )
+
+        m5_m6_state.clear()
+        m5_m6_state.update(
+            {
+                "enabled": True,
+                "writer_call_count": 2,
+                "source_chars": max(len(source_text), int(content_source_chars)),
+                "m6_flags": m6_hints,
+                "draft_a_char_count": len(draft_a),
+                "polished_char_count": len(polished_clean),
+            }
+        )
+
+        combined = dict(resp2)
+        combined["text"] = polished_clean
+        combined["usage"] = _merge_usage_dicts(resp1.get("usage"), resp2.get("usage"))
+        return combined
+
+    return _wrapped
+
+
+class _ReceiptCapturingClient:
+    """하네스 클라이언트를 감싸 구독 디스패처 영수증(`receipt`/`usage`)을 수집한다."""
+
+    def __init__(self, inner: Any, receipts_sink: list[dict[str, Any]]) -> None:
+        self._inner = inner
+        self._receipts_sink = receipts_sink
+
+    def generate(self, prompt: str, *, system_prompt: str | None = None, stream: bool = False) -> dict:
+        response = self._inner.generate(prompt, system_prompt=system_prompt, stream=stream)
+        if isinstance(response, dict):
+            rec = response.get("receipt")
+            if isinstance(rec, Mapping):
+                self._receipts_sink.append(dict(rec))
+            elif isinstance(response.get("usage"), Mapping):
+                self._receipts_sink.append({"usage": dict(response["usage"])})
+        return response
+
+
+class _AgCascadeClient:
+    """AG 로컬 LS RPC(`SendUserCascadeMessage` 한도 상향)용 하네스 호환 클라이언트."""
+
+    def __init__(
+        self,
+        *,
+        dispatch_model: str,
+        title: str,
+        receipts_sink: list[dict[str, Any]],
+        transmission_sink: list[dict[str, Any]],
+        rpc_post_fn: Callable[[str, Mapping[str, Any]], tuple[int, dict[str, Any]]] | None = None,
+        brain_dir: Path | None = None,
+    ) -> None:
+        self._dispatch_model = dispatch_model
+        self._title = title
+        self._receipts_sink = receipts_sink
+        self._transmission_sink = transmission_sink
+        self._rpc_post_fn = rpc_post_fn
+        self._brain_dir = brain_dir
+
+    def generate(self, prompt: str, *, system_prompt: str | None = None, stream: bool = False) -> dict:
+        response = call_ag_cascade_rpc(
+            prompt,
+            system_prompt,
+            dispatch_model=self._dispatch_model,
+            title=self._title,
+            timeout_seconds=LONG_FORM_TIMEOUT_SECONDS,
+            rpc_post_fn=self._rpc_post_fn,
+            brain_dir=self._brain_dir,
+        )
+        tr = response.get("input_transmission")
+        if isinstance(tr, Mapping):
+            self._transmission_sink.append(dict(tr))
+        rec = response.get("receipt")
+        if isinstance(rec, Mapping):
+            self._receipts_sink.append(dict(rec))
+        return response
+
+
+def _make_high_quality_critic_fn(
+    critic_slots: Sequence[CriticRouteSlot],
+    *,
+    quota_store: QuotaStore,
+    prompts_dir: Path,
+    critic_state: dict[str, Any],
+    critic_route_sink: list[dict[str, Any]],
+    critic_reported_sink: list[str],
+    model_reported_sink: list[str],
+    now_utc: Any = None,
+    client_factory: Callable[..., Any] | None = None,
+) -> Callable[[str, str], dict]:
+    """고품질 검수 4슬롯 순차 폴백 함수(전 슬롯 소진·실패 시 무료 풀 대체 절대 금지)."""
+    # 프롬프트 존재를 사전 검증(fail-fast)
+    make_free_critic_fn(object(), prompts_dir=prompts_dir)
+    factory = client_factory or build_harness_client
+
+    def _critic(source_text: str, note: str) -> dict:
+        slot_reasons: list[str] = []
+        for slot in critic_slots:
+            usable, status_reason = quota_store.can_use_critic_slot(slot, now_utc=now_utc)
+            if not usable:
+                slot_reasons.append(f"slot#{slot.slot_index}:{status_reason}")
+                continue
+            # 요청 발사 직전 선차감(+1)
+            quota_store.record_critic_attempt_before_call(slot, now_utc=now_utc)
+            try:
+                critic_client = factory(
+                    provider=slot.provider,
+                    model=slot.model,
+                    fallback_scope="none",
+                    paid_fallback_route=None,
+                )
+                critic_client = _RouteEvidenceClient(critic_client, role="critic")
+                raw_fn = make_free_critic_fn(critic_client, prompts_dir=prompts_dir, max_attempts=1)
+                wrapped = _wrap_critic_fn_capturing_model_reported(
+                    raw_fn,
+                    model_reported_sink,
+                    critic_route_sink,
+                    role_reported_sink=critic_reported_sink,
+                )
+                response = wrapped(source_text, note)
+                critic_state["status"] = "completed"
+                critic_state["selected_slot_index"] = slot.slot_index
+                critic_state["slot_reasons"] = slot_reasons
+                return response
+            except Exception as exc:  # noqa: BLE001 — 다음 검수 슬롯으로 순차 폴백
+                if slot.cap_mode == "http_429" and is_rate_limited_exception(exc):
+                    quota_store.mark_critic_exhausted_by_429(slot, now_utc=now_utc)
+                    slot_reasons.append(f"slot#{slot.slot_index}:http_429_exhausted")
+                else:
+                    slot_reasons.append(f"slot#{slot.slot_index}:call_failed({type(exc).__name__})")
+                continue
+
+        # 전 검수 슬롯 소진/실패 → 무료 풀(Flash-Lite·Gemma) 대체 절대 금지
+        reason_summary = "; ".join(slot_reasons) if slot_reasons else "no_critic_slots_configured"
+        critic_state["status"] = "exhausted_no_fallback"
+        critic_state["reason"] = reason_summary
+        critic_state["slot_reasons"] = slot_reasons
+        return {
+            "findings": [],
+            "usage": None,
+            "source": "exhausted_no_fallback",
+        }
+
+    return _critic
+
+
+def _prompt_standard_fallback_consent(
+    args: argparse.Namespace,
+    *,
+    input_fn: Callable[[str], str] | None = None,
+) -> bool:
+    """고품질 일일 20회 소진 안내 문구를 출력하고 일반품질 전환 승인 여부를 판정한다."""
+    print(HIGH_QUALITY_EXHAUSTED_PROMPT, file=sys.stderr)
+    if bool(getattr(args, "approve_standard_fallback", False)):
+        return True
+    if bool(getattr(args, "non_interactive", False)):
+        return False
+    reader = input_fn
+    if reader is None:
+        if not getattr(sys.stdin, "isatty", lambda: False)():
+            return False
+        reader = input
+    try:
+        answer = reader("")
+    except EOFError:
+        return False
+    return str(answer).strip().lower() in {"y", "yes", "예", "ㅇ"}
 
 
 def sanitize_for_filename(value: str) -> str:
@@ -859,21 +1404,47 @@ def _has_usable_body_text(data: dict) -> bool:
     return isinstance(body_text, str) and bool(body_text.strip())
 
 
+def _has_usable_text_post_source(data: dict) -> bool:
+    """원저자 직접 텍스트(`body_text`·`author_thread`·원저자 `ocr_text`)가 있는지 판정한다.
+
+    타인 댓글이나 피인용(`quoted`·`quoted` OCR)만 존재하는 입력은 원저자 본문이
+    아니므로 유효한 text_post 소스로 인정하지 않는다.
+    """
+    if _has_usable_body_text(data):
+        return True
+    meta = data.get("meta")
+    author = meta.get("author") if isinstance(meta, dict) else None
+    selected = _select_author_comments(
+        data.get("comments"), data.get("author_thread"), author=author
+    )
+    if selected.author_thread:
+        return True
+    self_ocr, _quoted_texts, _quoted_ocr = _partition_quoted_and_ocr(data)
+    return bool(self_ocr)
+
+
 def _text_post_evidence(data: dict) -> str:
-    """본문과 OCR에서 전사 관련성 판정에 쓸 텍스트를 모은다."""
+    """본문·원저자 연속글과 원저자 OCR에서 전사 관련성 판정에 쓸 텍스트를 모은다.
+
+    피인용(`quoted`, 피인용 OCR)은 단독 `text_post` 합성 소스가 아니므로
+    짧은 유효 전사를 밀어내는 비교 근거에서 제외한다.
+    """
     parts: list[str] = []
     body_text = data.get("body_text")
     if isinstance(body_text, str) and body_text.strip():
         parts.append(body_text.strip())
-    ocr_text = data.get("ocr_text")
-    if isinstance(ocr_text, list):
-        for entry in ocr_text:
-            if isinstance(entry, str) and entry.strip():
-                parts.append(entry.strip())
-            elif isinstance(entry, dict):
-                text = entry.get("text")
-                if isinstance(text, str) and text.strip():
-                    parts.append(text.strip())
+    meta = data.get("meta")
+    author = meta.get("author") if isinstance(meta, dict) else None
+    selected = _select_author_comments(
+        data.get("comments"), data.get("author_thread"), author=author
+    )
+    for chunk in selected.author_thread:
+        if chunk.strip():
+            parts.append(chunk.strip())
+    self_ocr, _quoted_texts, _quoted_ocr = _partition_quoted_and_ocr(data)
+    for chunk in self_ocr:
+        if chunk.strip():
+            parts.append(chunk.strip())
     return chr(10).join(parts)
 
 
@@ -899,16 +1470,98 @@ def _is_short_unrelated_transcript(data: dict) -> bool:
     return bool(evidence_tokens) and not bool(transcript_tokens & evidence_tokens)
 
 
+def get_recollect_reasons(data: dict) -> tuple[str, ...]:
+    """`meta.verdict`/`meta.content_label`이 `challenge`/`failed`이면 재수집 사유 튜플을 반환한다."""
+    raw_meta = data.get("meta")
+    if not isinstance(raw_meta, dict):
+        return ()
+    reasons: list[str] = []
+    for key in ("verdict", "content_label"):
+        raw_val = raw_meta.get(key)
+        if isinstance(raw_val, str):
+            norm = raw_val.strip().lower()
+            if norm in _RECOLLECT_COLLECTION_VALUES:
+                reasons.append(f"{key}={norm}")
+    return tuple(reasons)
+
+
+def is_recollect_required_payload(data: dict) -> bool:
+    """수집 상태가 `challenge` 또는 `failed`라 노트를 만들지 말아야 하는지 판정한다."""
+    return bool(get_recollect_reasons(data))
+
+
+def resolve_recollect_list_path(args: argparse.Namespace) -> Path:
+    """재수집 목록 JSONL 경로를 반환한다(볼트 내부 쓰기 금지)."""
+    explicit = getattr(args, "recollect_list", None)
+    if explicit:
+        explicit_path = Path(explicit)
+        if is_vault_note_path(explicit_path, explicit_vault=False):
+            raise NotePipeError(
+                f"--recollect-list 경로로 볼트 내부 경로를 지정할 수 없습니다: {explicit_path}"
+            )
+        return explicit_path
+    if not getattr(args, "vault", False) and getattr(args, "out", None):
+        candidate_dir = Path(args.out)
+        if not is_vault_note_path(candidate_dir / "recollect.jsonl", explicit_vault=False):
+            return candidate_dir / "recollect.jsonl"
+    return get_runs_dir() / "recollect.jsonl"
+
+
+def append_recollect_entry(
+    recollect_path: Path,
+    *,
+    data: dict,
+    reasons: Sequence[str],
+    input_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """재수집 대상 항목을 JSONL 파일에 한 줄 추가한다."""
+    from datetime import datetime, timezone
+
+    raw_meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    entry: dict[str, Any] = {
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "url": str(data.get("source") or raw_meta.get("final_url") or ""),
+        "platform": str(data.get("platform") or "unknown"),
+        "verdict": raw_meta.get("verdict"),
+        "content_label": raw_meta.get("content_label"),
+        "reasons": list(reasons),
+        "input_path": str(Path(input_path).resolve(strict=False)) if input_path else None,
+    }
+    target = Path(recollect_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def is_empty_no_speech_payload(data: dict) -> bool:
+    """단건·배치가 공유하는 빈 `no_speech` 판정(합성할 전사·원저자 `text_post` 소스 부재)."""
+    raw_meta = data.get("meta")
+    raw_transcript = data.get("transcript")
+    raw_body_text = data.get("body_text")
+    return (
+        isinstance(raw_meta, dict)
+        and raw_meta.get("transcript_label") == "no_speech"
+        and isinstance(raw_transcript, str)
+        and not raw_transcript.strip()
+        and isinstance(raw_body_text, str)
+        and not raw_body_text.strip()
+        and not _has_usable_text_post_source(data)
+    )
+
+
 def select_source_kind(data: dict) -> str:
     """8-key dict에서 `source_kind`(`"transcript"` | `"text_post"`)를 결정한다.
 
-    기본 우선순위는 transcript다. 단 짧고 body/OCR과 핵심 토큰이 겹치지 않는
-    배경음·잡음 전사는 text_post를 덮지 못한다. transcript가 없거나 무효인데
-    body_text가 유효하면 text_post를 쓴다. 둘 다 무효면 NotePipeError를 낸다.
+    기본 우선순위는 transcript다. 단 짧고 원저자 body/연속글/OCR과 핵심 토큰이 겹치지 않는
+    배경음·잡음 전사는 원저자 text_post 소스가 있을 때만 text_post에 양보한다.
+    transcript가 없거나 무효인데 원저자 text_post 소스가 유효하면 text_post를 쓴다.
+    둘 다 무효면 NotePipeError를 낸다.
     """
-    if _has_usable_transcript(data) and not _is_short_unrelated_transcript(data):
+    usable_text_post = _has_usable_text_post_source(data)
+    if _has_usable_transcript(data) and not (usable_text_post and _is_short_unrelated_transcript(data)):
         return "transcript"
-    if _has_usable_body_text(data):
+    if usable_text_post:
         return "text_post"
     raise NotePipeError(
         "입력 JSON에 유효한 'transcript'도 'body_text'도 없습니다 — 합성할 "
@@ -1584,48 +2237,259 @@ def assess_collection_status(data: dict) -> CollectionStatusAssessment:
     )
 
 
-def build_text_post_source(
-    data: dict, *, collection_status: CollectionStatusAssessment | None = None
-) -> tuple[str, str]:
-    """text_post의 `(콘텐츠 문자열, 모델 입력 최종 문자열)`을 구성한다.
+def _normalize_media_path(path: object) -> str | None:
+    if not isinstance(path, str):
+        return None
+    stripped = path.strip()
+    return stripped.replace("\\", "/") if stripped else None
 
-    콘텐츠 순서는 `[본문]`→`[원저자 연속글]`→`[원저자 댓글]`→`[OCR 텍스트]`
-    이며, 그 제목은 결손 여부와 무관하게 고정한다. `[수집 상태]`는 콘텐츠
-    밖의 선두 메타 구역으로 항상 붙는다.
-    """
-    body_text = data.get("body_text")
-    if not isinstance(body_text, str) or not body_text.strip():
-        raise NotePipeError(
-            "text_post 경로인데 'body_text'가 비어 있습니다 — 합성할 본문이 없습니다."
+
+def _resolve_origin_role(origin: object, origin_roles: Mapping[str, str]) -> str | None:
+    if not isinstance(origin, str):
+        return None
+    tag = origin.strip()
+    if not tag:
+        return None
+    if tag in origin_roles:
+        return origin_roles[tag]
+    if tag.startswith("quoted:"):
+        return "quoted"
+    if tag.startswith("comment:"):
+        return "other_comment"
+    return None
+
+
+def _partition_quoted_and_ocr(data: dict) -> tuple[list[str], list[str], list[str]]:
+    """sipher 입력에서 `(원글·원저자댓글 OCR, 인용 글 본문, 인용 글 OCR)`을 분리하고 타인 댓글 OCR을 제외한다."""
+    raw_meta = data.get("meta")
+    meta = raw_meta if isinstance(raw_meta, dict) else None
+    raw_author = meta.get("author") if meta is not None else None
+    root_author = raw_author if isinstance(raw_author, str) and raw_author else None
+
+    origin_roles: dict[str, str] = {"self": "self"}
+    tweet_id_roles: dict[str, str] = {}
+    path_roles: dict[str, str] = {}
+
+    if meta is not None:
+        for id_key in ("tweet_id", "code"):
+            raw_id = meta.get(id_key)
+            if raw_id is not None and str(raw_id).strip():
+                tweet_id_roles[str(raw_id).strip()] = "self"
+
+    def _register_paths(paths_obj: object, role: str) -> None:
+        if isinstance(paths_obj, list):
+            for p in paths_obj:
+                norm = _normalize_media_path(p)
+                if norm is not None:
+                    path_roles.setdefault(norm, role)
+
+    author_quoted_queue: list[object] = []
+    if isinstance(data.get("quoted"), list):
+        author_quoted_queue.extend(data["quoted"])
+
+    raw_thread = data.get("author_thread")
+    if isinstance(raw_thread, list):
+        for item in raw_thread:
+            if not isinstance(item, dict):
+                continue
+            if item.get("id") is not None and str(item["id"]).strip():
+                tweet_id_roles[str(item["id"]).strip()] = "self"
+            _register_paths(item.get("media_paths"), "self")
+            if isinstance(item.get("quoted"), list):
+                author_quoted_queue.extend(item["quoted"])
+
+    other_quoted_queue: list[object] = []
+    raw_comments = data.get("comments")
+    if isinstance(raw_comments, list):
+        for item in raw_comments:
+            if not isinstance(item, dict):
+                continue
+            item_author = item.get("author")
+            is_author = bool(root_author and isinstance(item_author, str) and item_author == root_author)
+            role = "author_comment" if is_author else "other_comment"
+            if item.get("id") is not None and str(item["id"]).strip():
+                cid = str(item["id"]).strip()
+                origin_roles[f"comment:{cid}"] = role
+                tweet_id_roles.setdefault(cid, role)
+            _register_paths(item.get("media_paths"), role)
+            if isinstance(item.get("quoted"), list):
+                (author_quoted_queue if is_author else other_quoted_queue).extend(item["quoted"])
+
+    quoted_texts: list[str] = []
+    seen_quoted_ids: set[str] = set()
+    idx = 0
+    while idx < len(author_quoted_queue):
+        q = author_quoted_queue[idx]
+        idx += 1
+        if not isinstance(q, dict):
+            continue
+        qid = str(q["id"]).strip() if q.get("id") is not None and str(q["id"]).strip() else ""
+        if qid:
+            origin_roles[f"quoted:{qid}"] = "quoted"
+            tweet_id_roles.setdefault(qid, "quoted")
+        _register_paths(q.get("media_paths"), "quoted")
+        if qid and qid in seen_quoted_ids:
+            continue
+        if qid:
+            seen_quoted_ids.add(qid)
+        if isinstance(q.get("quoted"), list):
+            author_quoted_queue.extend(q["quoted"])
+
+        q_author = q["author"].strip() if isinstance(q.get("author"), str) and q["author"].strip() else ""
+        raw_article = q.get("article")
+        q_title = (
+            raw_article["title"].strip()
+            if isinstance(raw_article, dict)
+            and isinstance(raw_article.get("title"), str)
+            and raw_article["title"].strip()
+            else ""
         )
+        q_text = q["text"].strip() if isinstance(q.get("text"), str) and q["text"].strip() else ""
+        if q_title or q_text:
+            q_lines: list[str] = []
+            if q_author:
+                q_lines.append(f"(@{q_author})")
+            if q_title:
+                q_lines.append(f"제목: {q_title}")
+            if q_text:
+                q_lines.append(q_text)
+            quoted_texts.append("\n".join(q_lines))
+
+    idx = 0
+    seen_other_ids: set[str] = set()
+    while idx < len(other_quoted_queue):
+        q = other_quoted_queue[idx]
+        idx += 1
+        if not isinstance(q, dict):
+            continue
+        qid = str(q["id"]).strip() if q.get("id") is not None and str(q["id"]).strip() else ""
+        if qid:
+            origin_roles.setdefault(f"quoted:{qid}", "other_comment")
+            tweet_id_roles.setdefault(qid, "other_comment")
+            if qid in seen_other_ids:
+                continue
+            seen_other_ids.add(qid)
+        _register_paths(q.get("media_paths"), "other_comment")
+        if isinstance(q.get("quoted"), list):
+            other_quoted_queue.extend(q["quoted"])
+
+    raw_media_files = meta.get("media_files") if meta is not None else None
+    if isinstance(raw_media_files, list):
+        for mf in raw_media_files:
+            if not isinstance(mf, dict):
+                continue
+            norm = _normalize_media_path(mf.get("path"))
+            if norm is None:
+                continue
+            role = _resolve_origin_role(mf.get("origin"), origin_roles)
+            if role is None and mf.get("tweet_id") is not None:
+                role = tweet_id_roles.get(str(mf["tweet_id"]).strip())
+            if role is not None:
+                path_roles.setdefault(norm, role)
+
+    self_ocr_texts: list[str] = []
+    quoted_ocr_texts: list[str] = []
+    ocr_entries = data.get("ocr_text")
+    if isinstance(ocr_entries, list):
+        for raw_entry in ocr_entries:
+            entry = _extract_ocr_text_entry(raw_entry)
+            if entry.text is None:
+                continue
+            role = None
+            if isinstance(raw_entry, dict):
+                role = _resolve_origin_role(raw_entry.get("origin"), origin_roles)
+                if role is None:
+                    norm = _normalize_media_path(raw_entry.get("media_path"))
+                    if norm is not None:
+                        role = path_roles.get(norm)
+            if role is None or role in {"self", "author_comment"}:
+                self_ocr_texts.append(entry.text)
+            elif role == "quoted":
+                quoted_ocr_texts.append(entry.text)
+
+    return self_ocr_texts, quoted_texts, quoted_ocr_texts
+
+
+@dataclass(frozen=True)
+class _TextPostParts:
+    primary_text: str
+    enumeration_text: str
+    content_text: str
+
+
+def _build_text_post_bundle(data: dict) -> _TextPostParts:
+    """text_post의 `(비피인용 원글, 열거/구조 원글, 전체 콘텐츠)`를 단일 조립한다."""
+    body_text = data.get("body_text")
+    has_body = isinstance(body_text, str) and bool(body_text.strip())
 
     meta = data.get("meta")
     author = meta.get("author") if isinstance(meta, dict) else None
     selected = _select_author_comments(
         data.get("comments"), data.get("author_thread"), author=author
     )
+    ocr_texts, quoted_texts, quoted_ocr_texts = _partition_quoted_and_ocr(data)
+    if not has_body and not selected.author_thread and not ocr_texts:
+        raise NotePipeError(
+            "text_post 경로인데 'body_text'가 비어 있습니다 — 합성할 본문이 없습니다."
+        )
 
-    ocr_texts: list[str] = []
-    ocr_entries = data.get("ocr_text")
-    if isinstance(ocr_entries, list):
-        for raw_entry in ocr_entries:
-            entry = _extract_ocr_text_entry(raw_entry)
-            if entry.text is not None:
-                ocr_texts.append(entry.text)
-
-    parts: list[str] = []
-    source_url = data.get("source")
-    if isinstance(source_url, str) and re.match(r"^https?://", source_url.strip(), re.IGNORECASE):
-        parts.append(f"[원문 URL]\n{source_url.strip()}")
-    parts.append(f"[본문]\n{body_text}")
+    non_ocr_parts: list[str] = []
+    if has_body:
+        non_ocr_parts.append(f"[본문]\n{body_text}")
+    thread_body = "\n\n".join(selected.author_thread) if selected.author_thread else ""
     if selected.author_thread:
-        parts.append(f"[원저자 연속글]\n{'\n\n'.join(selected.author_thread)}")
+        non_ocr_parts.append(f"[원저자 연속글]\n{thread_body}")
     if selected.author_comments:
-        parts.append(f"[원저자 댓글]\n{'\n\n'.join(selected.author_comments)}")
-    if ocr_texts:
-        parts.append(f"[OCR 텍스트]\n{'\n\n'.join(ocr_texts)}")
+        non_ocr_parts.append(f"[원저자 댓글]\n{'\n\n'.join(selected.author_comments)}")
 
-    content_text = "\n\n---\n\n".join(parts)
+    ocr_body = "\n\n".join(ocr_texts) if ocr_texts else ""
+    primary_parts = [*non_ocr_parts, f"[OCR 텍스트]\n{ocr_body}"] if ocr_texts else list(non_ocr_parts)
+
+    quoted_parts: list[str] = []
+    if quoted_texts:
+        quoted_parts.append(f"[인용 글]\n{'\n\n'.join(quoted_texts)}")
+    if quoted_ocr_texts:
+        quoted_parts.append(f"[인용 글 OCR 텍스트]\n{'\n\n'.join(quoted_ocr_texts)}")
+
+    primary_text = "\n\n---\n\n".join(primary_parts)
+    has_primary_prose = has_body or bool(selected.author_thread)
+    prose_chars = (len(body_text.strip()) if has_body else 0) + (
+        len(thread_body.strip()) if selected.author_thread else 0
+    )
+    ocr_chars = len(ocr_body.strip()) if ocr_texts else 0
+    keep_ocr_in_enum = (
+        not ocr_texts
+        or not has_primary_prose
+        or should_preserve_cardnews_ocr(prose_chars, ocr_chars)
+    )
+    enumeration_text = primary_text if keep_ocr_in_enum else "\n\n---\n\n".join(non_ocr_parts)
+    content_text = "\n\n---\n\n".join([*primary_parts, *quoted_parts])
+    return _TextPostParts(
+        primary_text=primary_text,
+        enumeration_text=enumeration_text,
+        content_text=content_text,
+    )
+
+
+def _build_text_post_parts(
+    data: dict,
+) -> tuple[str, str]:
+    """text_post의 `(원저자 비피인용 문자열, 전체 콘텐츠 문자열)`을 구성한다."""
+    bundle = _build_text_post_bundle(data)
+    return bundle.primary_text, bundle.content_text
+
+
+def build_text_post_source(
+    data: dict, *, collection_status: CollectionStatusAssessment | None = None
+) -> tuple[str, str]:
+    """text_post의 `(콘텐츠 문자열, 모델 입력 최종 문자열)`을 구성한다.
+
+    콘텐츠 순서는 `[본문]`→`[원저자 연속글]`→`[원저자 댓글]`→`[OCR 텍스트]`→
+    (존재 시)`[인용 글]`→(존재 시)`[인용 글 OCR 텍스트]`이며, 그 제목은 결손
+    여부와 무관하게 고정한다. `[수집 상태]`는 콘텐츠 밖의 선두 메타 구역으로
+    항상 붙는다.
+    """
+    _primary_text, content_text = _build_text_post_parts(data)
     status = collection_status or assess_collection_status(data)
     final_text = f"{status.render_source_block()}\n\n---\n\n{content_text}"
     return content_text, final_text
@@ -1684,9 +2548,6 @@ def build_note_source(
         context_parts = _transcript_context_parts(data, content_text)
         if context_parts:
             content_text = "\n\n---\n\n".join([*context_parts, f"[전사]\n{content_text}"])
-        source_url = data.get("source")
-        if isinstance(source_url, str) and re.match(r"^https?://", source_url.strip(), re.IGNORECASE):
-            content_text = f"[원문 URL]\n{source_url.strip()}\n\n---\n\n{content_text}"
         if status.has_reportable_deficit:
             return (
                 source_kind,
@@ -1857,6 +2718,49 @@ def merge_chunk_results(results: list[HarnessResult], chunks: list[str]) -> Harn
         for key in results[0].meta
     }
     meta["transcript_chunks"] = len(results)
+    writer_obs = meta.get("writer_model_reported_observations")
+    if isinstance(writer_obs, list) and writer_obs:
+        meta["writer_model_reported"] = aggregate_model_reported([str(v) for v in writer_obs])
+    critic_obs = meta.get("critic_model_reported_observations")
+    if isinstance(critic_obs, list) and critic_obs:
+        meta["critic_model_reported"] = aggregate_model_reported([str(v) for v in critic_obs])
+    critic_receipts = meta.get("critic_receipts")
+    if isinstance(critic_receipts, list) and critic_receipts:
+        providers = [str(r["provider"]) for r in critic_receipts if isinstance(r, Mapping) and r.get("provider")]
+        models = [str(r["model"]) for r in critic_receipts if isinstance(r, Mapping) and r.get("model")]
+        req_providers = [
+            str(r["requested_provider"])
+            for r in critic_receipts
+            if isinstance(r, Mapping) and r.get("requested_provider")
+        ]
+        req_models = [
+            str(r["requested_model"])
+            for r in critic_receipts
+            if isinstance(r, Mapping) and r.get("requested_model")
+        ]
+        finishes = [
+            str(r["finish_reason"])
+            for r in critic_receipts
+            if isinstance(r, Mapping) and r.get("finish_reason") is not None
+        ]
+        if providers:
+            meta["critic_actual_provider"] = aggregate_model_reported(providers)
+        if models:
+            meta["critic_actual_model"] = aggregate_model_reported(models)
+        if req_providers:
+            meta["critic_requested_provider"] = aggregate_model_reported(req_providers)
+        if req_models:
+            meta["critic_requested_model"] = aggregate_model_reported(req_models)
+        if finishes:
+            meta["critic_finish_reason"] = aggregate_model_reported(finishes)
+        if not isinstance(critic_obs, list) or not critic_obs:
+            rep_from_receipts = [
+                str(r["model_reported"])
+                for r in critic_receipts
+                if isinstance(r, Mapping) and r.get("model_reported") is not None
+            ]
+            if rep_from_receipts:
+                meta["critic_model_reported"] = aggregate_model_reported(rep_from_receipts)
     tokens = {
         key: _merge_values([r.tokens[key] for r in results])
         if all(key in r.tokens for r in results)
@@ -2310,23 +3214,31 @@ def parse_mixed_model_reported(label: str) -> list[str] | None:
     return values
 
 
-def _capture_response_provenance(response: Mapping[str, object], sink: list[dict[str, str]]) -> None:
+def _capture_response_provenance(response: Mapping[str, object], sink: list[dict[str, Any]]) -> None:
     provider = response.get("provider")
     model = response.get("model")
     if provider is None or model is None:
         return
+    reported = response.get("model_reported")
+    finish_reason = response.get("finish_reason")
     sink.append(
         {
             "provider": str(provider),
             "model": str(model),
             "requested_provider": str(response.get("requested_provider") or ""),
             "requested_model": str(response.get("requested_model") or ""),
+            "model_reported": str(reported) if reported is not None else None,
+            "finish_reason": str(finish_reason) if finish_reason is not None else None,
         }
     )
 
 
 def _wrap_generate_fn_capturing_model_reported(
-    generate_fn: Callable[..., dict], sink: list[str], route_sink: list[dict[str, str]] | None = None
+    generate_fn: Callable[..., dict],
+    sink: list[str],
+    route_sink: list[dict[str, Any]] | None = None,
+    *,
+    role_reported_sink: list[str] | None = None,
 ) -> Callable[..., dict]:
     """`generate_fn`(팩토리 산출물)을 감싸 모든 패스 호출의 `response["model_reported"]`를
     `sink`에 누적한다(G5 P0 FIX-1). 팩토리 자체(note_harness.make_generate_fn)는
@@ -2339,6 +3251,8 @@ def _wrap_generate_fn_capturing_model_reported(
         reported = response.get("model_reported")
         if reported is not None:
             sink.append(str(reported))
+            if role_reported_sink is not None:
+                role_reported_sink.append(str(reported))
         if route_sink is not None:
             _capture_response_provenance(response, route_sink)
         return response
@@ -2347,16 +3261,22 @@ def _wrap_generate_fn_capturing_model_reported(
 
 
 def _wrap_critic_fn_capturing_model_reported(
-    critic_fn: Callable[[str, str], dict], sink: list[str], route_sink: list[dict[str, str]] | None = None
+    critic_fn: Callable[[str, str], dict],
+    sink: list[str],
+    route_sink: list[dict[str, Any]] | None = None,
+    *,
+    role_reported_sink: list[str] | None = None,
 ) -> Callable[[str, str], dict]:
     """critic_fn 버전의 `_wrap_generate_fn_capturing_model_reported` — critic
-    응답에도 `model_reported`가 있으면 동일 sink에 합류시킨다(FIX-1)."""
+    응답에도 `model_reported`가 있으면 전체 합산 sink와 critic 전용 sink에 각각 누적한다."""
 
     def _wrapped(transcript: str, note: str) -> dict:
         response = critic_fn(transcript, note)
         reported = response.get("model_reported")
         if reported is not None:
             sink.append(str(reported))
+            if role_reported_sink is not None:
+                role_reported_sink.append(str(reported))
         if route_sink is not None:
             _capture_response_provenance(response, route_sink)
         return response
@@ -2398,33 +3318,6 @@ def should_run_plan_with_contract(
     return quality_fixture is None and not should_skip_plan_for_text_post(
         source_kind, synthesis_source_text
     )
-
-
-def fixture_with_source_url_contract(
-    fixture: dict[str, object], source_url: object
-) -> dict[str, object]:
-    """Add the input's root URL to a benchmark fixture when it is not listed."""
-    if not isinstance(source_url, str) or not re.match(r"^https?://", source_url, re.I):
-        return fixture
-    existing = fixture.get("required_urls", [])
-    if not isinstance(existing, list):
-        return fixture
-    if any(
-        isinstance(item, dict) and str(item.get("url", "")).casefold() == source_url.casefold()
-        for item in existing
-    ):
-        return fixture
-    merged = dict(fixture)
-    merged["required_urls"] = [
-        *(dict(item) for item in existing if isinstance(item, dict)),
-        {
-            "id": "source-root-url",
-            "url": source_url,
-            "description": "원문 게시글 URL",
-            "description_any_of": [["원문"], ["게시글", "포스트", "콘텐츠", "글"]],
-        },
-    ]
-    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -2483,7 +3376,8 @@ def check_paid_vendor_usage_guard(
 
 
 # ---------------------------------------------------------------------------
-# 애매한 소스 전용 프리미엄 아비터(round-16 계약 §3.2)
+# 애매한 소스 전용 프리미엄 아비터(round-16 계약 §3.2; 구 채택 근거 r20~23은 r24에서 철회,
+# 현행 D-11·D-12에 따라 `--allow-paid-fallback` 명시 opt-in 및 무료 critic 풀 소진 뒤에만 동작)
 # ---------------------------------------------------------------------------
 
 _AG_GPT_OSS_LABEL = "GPT-OSS 120B (Medium)"
@@ -2554,7 +3448,7 @@ def build_arbiter_brief(source_text: str, note: str) -> str:
         "근거성 대조 대상으로만 취급합니다.\n\n"
         f"{source_start}\n{source_text}\n{source_end}\n\n"
         f"{note_start}\n{note}\n{note_end}\n\n"
-        "출력은 코드펜스 없이 raw JSON 객체 하나입니다:\n"
+        "출력은 코드펜스 없이 raw JSON 객체 하나입니다(선택 필드 \"lens\"·\"rule_id\"는 생략 가능하며 생략 시 source_fidelity로 처리됩니다):\n"
         '{"findings": [{"claim": "...", "verdict": "ungrounded|uncertain", "evidence": "..."}]}\n'
     )
 
@@ -2591,7 +3485,25 @@ def _parse_arbiter_findings(raw_text: str) -> tuple[list[dict] | None, str | Non
             return None, "invalid_schema"
         if not isinstance(finding.get("claim"), str) or not isinstance(finding.get("evidence"), str):
             return None, "invalid_schema"
-        if finding.get("verdict") not in _VALID_ARBITER_VERDICTS:
+        raw_lens = finding.get("lens")
+        if raw_lens is not None:
+            if not isinstance(raw_lens, str):
+                return None, "invalid_schema"
+            normalized_lens = _normalize_critic_lens(raw_lens)
+            if normalized_lens not in _VALID_CRITIC_LENSES:
+                return None, "invalid_schema"
+        else:
+            normalized_lens = ""
+        raw_rule_id = finding.get("rule_id")
+        if raw_rule_id is not None and not isinstance(raw_rule_id, str):
+            return None, "invalid_schema"
+        verdict = finding.get("verdict")
+        if not normalized_lens or normalized_lens == "source_fidelity":
+            if not isinstance(verdict, str) or verdict.lower() not in _VALID_ARBITER_VERDICTS:
+                return None, "invalid_schema"
+        elif verdict is not None and (
+            not isinstance(verdict, str) or verdict.lower() not in _VALID_ARBITER_VERDICTS
+        ):
             return None, "invalid_schema"
     return findings, None
 
@@ -2819,11 +3731,14 @@ def run_ambiguous_source_arbiter(
 ) -> dict:
     """프리미엄 아비터 4단계 폴백 체인(계약 §3.2.2, §3.2.8) 전체를 구동한다.
 
+    정정(r24·D-12): 구 채택 근거(round-20~23)는 round-24에서 철회됐으며,
+    `allow_paid_fallback=True`(`--allow-paid-fallback` 명시 opt-in)일 때만
+    실제 유료 단계를 시도한다.
     순서: AG GPT-OSS 120B → AG Gemini 3.1 Pro → Codex gpt-5.6-luna(low) →
-    Claude Haiku(low, second-opinion 미경유) → 전부 실패 시 GLM-5.2 free
-    fallback. 첫 유효 findings에서 즉시 종료한다(dual-generation/앙상블
-    금지). `audit_sink`에 각 단계의 성공/skip/실패 상태 코드만 남기고
-    원문·노트·stderr 전문은 남기지 않는다.
+    Claude Haiku(low, second-opinion 미경유) → 전부 실패 시 `free_fallback_factory`
+    (`FALLBACK_CHAINS["critic_free_pool"]` 무료 critic 풀)로 복귀. 첫 유효
+    findings에서 즉시 종료한다(dual-generation/앙상블 금지). `audit_sink`에 각 단계의
+    성공/skip/실패 상태 코드만 남기고 원문·노트·stderr 전문은 남기지 않는다.
     """
     if not allow_paid_fallback:
         audit_sink.append({"stage": "premium_fallback", "status": "disabled_by_user_policy"})
@@ -2930,7 +3845,7 @@ def run_ambiguous_source_arbiter(
     else:
         audit_sink.append({"stage": "claude_haiku", "status": "guard_skip", "decision": claude_guard.decision})
 
-    # 4단계 전부 실패 → 기존 GLM-5.2 critic으로 lazy fallback(계약 §3.2.8).
+    # 4단계 전부 실패 → 무료 critic 풀(`free_fallback_factory`, 구 GLM-5.2는 09-04 종료)로 lazy fallback(계약 §3.2.8).
     audit_sink.append({"stage": "free_fallback", "status": "start"})
     fallback_fn = free_fallback_factory()
     response = fallback_fn(source_text, note)
@@ -3016,6 +3931,15 @@ def did_use_paid_fallback(
     )
 
 
+_ASSEMBLED_TEXT_POST_BLOCK_RE = re.compile(
+    r"(?m)^\[(?:본문|원저자 연속글|OCR 텍스트)\]\s*$"
+)
+
+
+def _has_assembled_text_post_blocks(source_text: str) -> bool:
+    return bool(_ASSEMBLED_TEXT_POST_BLOCK_RE.search(source_text))
+
+
 def run_note_harness(
     transcript: str,
     *,
@@ -3033,8 +3957,13 @@ def run_note_harness(
     paid_context: PaidFallbackContext | None = None,
     long_material_preparation: LongMaterialPreparation | None = None,
     long_material_fallback_transcript: str | None = None,
+    expected_preserved_ranges: Sequence[PreservedRange] | None = None,
     quality_fixture: dict[str, object] | None = None,
     timeline_source: str | None = None,
+    primary_source_text: str | None = None,
+    enumeration_source_text: str | None = None,
+    long_material_fallback_primary_source_text: str | None = None,
+    long_material_fallback_enumeration_source_text: str | None = None,
 ) -> tuple[HarnessResult, float, str]:
     """프로파일에 맞춰 `run_harness`를 구동한다.
 
@@ -3051,15 +3980,15 @@ def run_note_harness(
             text_post plan-skip 길이는 이 값을 재며, `None`이면 기존 호출자
             하위호환을 위해 `transcript`를 사용한다.
         critic_provider, critic_model: critic 전용 provider/model(round-10
-            계약 §3). 둘 다 `None`이면 `DEFAULT_CRITIC_PROVIDER`/
-            `DEFAULT_CRITIC_MODEL`(nvidia_nim/z-ai/glm-5.2 — round-15 critic
-            능력 벤치에서 무료 후보 5종 중 recall·precision 최우수)로 해석해
-            synthesis와 분리된 별도 client를 만든다. `_validate_args`가 부분
-            지정을 이미 막으므로 여기서는 "둘 다 있음" 또는 "둘 다 None"만 들어온다.
+            계약 §3). 둘 다 `None`이면 `default_critic_for_writer`가
+            `FALLBACK_CHAINS["critic_free_pool"]`(`CRITIC_CANDIDATES`, 구
+            `nvidia_nim/z-ai/glm-5.2` round-15 선정은 r24 철회 및 09-04 종료) 첫
+            항목으로 해석해 synthesis와 분리된 별도 client를 만든다. `_validate_args`가
+            부분 지정을 이미 막으므로 여기서는 "둘 다 있음" 또는 "둘 다 None"만 들어온다.
         use_premium_arbiter: True이고 ``allow_paid_fallback``·``allow_critic_fallback``도 True이며 critic이 명시되지 않았으면(round-16
-            계약 §3.2.1) 기존 GLM-5.2 critic 대신 프리미엄 아비터 4단계
-            폴백 체인(AG GPT-OSS → AG Gemini → Codex luna → Claude Haiku →
-            GLM-5.2 free fallback)을 critic_fn 자리에 주입한다. 반환된
+            계약 §3.2.1, D-12 유료 opt-in 전용; 구 r20~23 근거는 r24 철회) 무료 critic 풀이
+            전부 소진된 뒤 프리미엄 아비터 4단계 폴백 체인(AG GPT-OSS → AG Gemini →
+            Codex luna → Claude Haiku → 무료 critic fallback)을 시도한다. 반환된
             `HarnessResult.meta["arbiter_source"]`에 선택 경로가 additive로
             기록된다(사용되지 않았으면 `"none"`).
         allow_writer_fallback: False면 요청 writer만 호출한다. 모델 품질 bench는
@@ -3098,8 +4027,10 @@ def run_note_harness(
     )
     client = _RouteEvidenceClient(client, role="writer")
     model_reported_sink: list[str] = []
-    generation_route_sink: list[dict[str, str]] = []
-    critic_route_sink: list[dict[str, str]] = []
+    writer_reported_sink: list[str] = []
+    critic_reported_sink: list[str] = []
+    generation_route_sink: list[dict[str, Any]] = []
+    critic_route_sink: list[dict[str, Any]] = []
     prompts_dir = resolve_prompts_dir(source_kind)
     # round-16 계약 §3.2.2 — 프리미엄 아비터가 실제로 호출됐는지, 어느
     # 단계에서 findings를 얻었는지(또는 free fallback으로 복귀했는지)의
@@ -3110,7 +4041,10 @@ def run_note_harness(
     started_at = time.monotonic()
     try:
         generate_fn = _wrap_generate_fn_capturing_model_reported(
-            make_generate_fn(client), model_reported_sink, generation_route_sink
+            make_generate_fn(client),
+            model_reported_sink,
+            generation_route_sink,
+            role_reported_sink=writer_reported_sink,
         )
         synthesis_prompt_override: str | None = None
         if long_material_preparation is not None:
@@ -3130,16 +4064,17 @@ def run_note_harness(
                 + "쓰지 마라. 독자에게 이 자료는 처음부터 노트에 실린 원문이다.\n"
                 + "- 자료의 전문이 없다/제시되지 않았다/확인할 수 없다고 쓰지 마라. 전문은 "
                 + "노트에 그대로 실린다. 한계 섹션에도 이 내용을 적지 마라.\n"
-                + "- 소스 밀도 등급(D1/D2/D3) 같은 내부 판정 결과를 노트 본문에 출력하지 "
-                + "마라. 판정은 쓰기 전 사고로만 사용한다.\n"
+                + "- 소스 밀도 등급(D1/D2/D3) 판정은 첫 줄의 <!-- source-block-density: ... --> "
+                + "주석 표식에만 기록하고, 노트 본문 산문에는 출력하지 마라.\n"
             )
 
         if profile == "default":
-            # round-16 계약 §3.2.1 — critic 선택 우선순위: (1) 명시 critic이면
+            # round-16 계약 §3.2.1 및 현행 D-12 — critic 선택 우선순위: (1) 명시 critic이면
             # 그대로 사용, 프리미엄 아비터 없음. (2) 명시 critic이 없고
-            # GenerationRoute.use_premium_arbiter=True(text_post 회색지대)이면
-            # 프리미엄 아비터를 critic_fn 자리에 주입. (3) 그 외 현행 기본
-            # critic(nvidia_nim/z-ai/glm-5.2).
+            # GenerationRoute.use_premium_arbiter=True(text_post 회색지대)이며
+            # `--allow-paid-fallback`이 켜져 있으면 무료 critic 풀 소진 뒤에 프리미엄
+            # 아비터를 시도(구 r20~23 근거는 r24 철회). (3) 그 외 기본 무료 critic 풀
+            # (`default_critic_for_writer` → `FALLBACK_CHAINS["critic_free_pool"]`, 구 GLM-5.2는 09-04 종료).
             # critic fallback을 끄면 (2)와 유료 critic 꼬리도 붙지 않는다 —
             # 요청 critic이 실패하면 그 실패가 그대로 드러난다.
             critic_explicitly_specified = critic_provider is not None and critic_model is not None
@@ -3228,6 +4163,7 @@ def run_note_harness(
                     _free_then_premium_critic,
                     model_reported_sink,
                     critic_route_sink,
+                    role_reported_sink=critic_reported_sink,
                 )
             else:
                 # make_free_critic_fn은 critic.md를 즉시(eager) load_prompt하므로
@@ -3235,13 +4171,14 @@ def run_note_harness(
                 # try 블록 안에서 호출해야 raw traceback을 피한다(FIX-4a, 계약 §3
                 # P0-1 팩토리 승격에 따른 새 실패 표면. 기존에는 이 호출이 try
                 # 블록 밖에 있어 HarnessError가 main()의 except 튜플을 우회했다).
-                # round-10 계약 §3: critic은 synthesis와 분리된 client를 쓴다(기본
-                # nvidia_nim/z-ai/glm-5.2, 또는 명시 지정 값) — light profile은
-                # critic 자체를 안 쓰므로 이 client는 default profile에서만 만든다.
+                # round-10 계약 §3·현행 D-12: critic은 synthesis와 분리된 client를 쓴다(기본
+                # `default_critic_for_writer` 무료 critic 풀 첫 후보, 또는 명시 지정 값) —
+                # light profile은 critic 자체를 안 쓰므로 이 client는 default profile에서만 만든다.
                 critic_fn = _wrap_critic_fn_capturing_model_reported(
                     _free_then_selected_paid_critic if paid_critic_tail_enabled and not critic_explicitly_specified else _standard_free_critic,
                     model_reported_sink,
                     critic_route_sink,
+                    role_reported_sink=critic_reported_sink,
                 )
             # round-09 계약 §3: text_post 초단문(합성 소스 2,000자 미만)이면
             # 전사 전제 plan 게이트가 불필요한 repair 루프를 유발하는 것을
@@ -3272,6 +4209,7 @@ def run_note_harness(
         )
         source_contract_prompt = None
         contract_findings_fn = None
+        fixture_findings_fn = None
         if quality_fixture is not None:
             from tools.note_quality import (
                 quality_fixture_gate_findings,
@@ -3279,9 +4217,43 @@ def run_note_harness(
             )
 
             source_contract_prompt = render_quality_fixture_contract(quality_fixture)
-            contract_findings_fn = lambda note: quality_fixture_gate_findings(
-                note, quality_fixture
+            fixture_findings_fn = lambda note: quality_fixture_gate_findings(
+                note,
+                quality_fixture,
+                expected_preserved_ranges=expected_preserved_ranges,
             )
+
+        def _preserved_ranges_findings(note_text: str) -> list[Finding]:
+            if not expected_preserved_ranges:
+                return []
+            eq_check = verify_preserved_spans(note_text, expected_preserved_ranges)
+            out_findings: list[Finding] = []
+            for item in eq_check["items"]:
+                if item["status"] != "matched":
+                    out_findings.append(
+                        Finding(
+                            "core_artifact",
+                            f"복사용 장문 자료({item['label']}) 전문 코드펜스 보존 미충족({item['status']}, "
+                            f"{item['observed_chars']}/{item['expected_chars']}자) — 요약·생략 없이 전문을 코드블록으로 복원하십시오.",
+                            str(item["id"]),
+                        )
+                    )
+            return out_findings
+
+        if fixture_findings_fn is not None and expected_preserved_ranges:
+            def _combined_contract_findings(note_text: str) -> list[Finding]:
+                base = list(fixture_findings_fn(note_text))
+                seen_details = {f.detail for f in base}
+                for extra in _preserved_ranges_findings(note_text):
+                    if extra.detail not in seen_details:
+                        base.append(extra)
+                return base
+
+            contract_findings_fn = _combined_contract_findings
+        elif fixture_findings_fn is not None:
+            contract_findings_fn = fixture_findings_fn
+        elif expected_preserved_ranges:
+            contract_findings_fn = _preserved_ranges_findings
 
         result = run_harness(
             transcript,
@@ -3305,9 +4277,14 @@ def run_note_harness(
             repair_budget=0 if source_kind == "transcript" else 2,
             prompts_dir=prompts_dir,
             synthesis_prompt_override=synthesis_prompt_override,
+            require_source_block_densities=(
+                source_kind == "text_post" and _has_assembled_text_post_blocks(transcript)
+            ),
             source_contract_prompt=source_contract_prompt,
             contract_findings_fn=contract_findings_fn,
             timeline_source=timeline_source,
+            primary_source_text=primary_source_text,
+            enumeration_source_text=enumeration_source_text,
         )
     except TruncationSuspectedError as exc:
         # truncation 하드-스톱(승격 팩토리) — 부분 산출을 신뢰하지 않고 즉시
@@ -3321,16 +4298,65 @@ def run_note_harness(
         # NotePipeError로 매핑한다(FIX-4a/b, G5 P1 정직 라벨링).
         raise NotePipeError(f"하네스 실행 실패: {exc}") from exc
     elapsed = time.monotonic() - started_at
+    # F05(U45): 1차 캐시 실행의 소비 토큰·패스·writer 영수증을 폴백 결과에 병합해
+    # 비용 및 감사 누락을 막는다(최종 노트 본문·모델 ID는 폴백 응답 기준 유지).
+    # 일부 테스트 목(run_harness 튜플 반환 등)과 호환되도록 속성을 안전하게 조회한다.
+    prior_tokens = getattr(result, "tokens", None)
+    prior_token_passes = (
+        list(prior_tokens.get("passes", [])) if isinstance(prior_tokens, dict) else []
+    )
+    prior_total_known = (
+        prior_tokens.get("total_known") if isinstance(prior_tokens, dict) else None
+    )
+    prior_free_total = (
+        prior_tokens.get("free_total") if isinstance(prior_tokens, dict) else None
+    )
+    prior_premium_total = (
+        prior_tokens.get("premium_total") if isinstance(prior_tokens, dict) else None
+    )
+    prior_passes_run = list(getattr(result, "passes_run", []))
+    prior_writer_receipts = [dict(route) for route in generation_route_sink]
+    prior_writer_req_providers = [
+        route["requested_provider"] for route in generation_route_sink if route.get("requested_provider")
+    ]
+    prior_writer_req_models = [
+        route["requested_model"] for route in generation_route_sink if route.get("requested_provider")
+    ]
+    prior_writer_reported_obs = list(writer_reported_sink)
+    prior_critic_receipts = [dict(route) for route in critic_route_sink]
+    prior_critic_actual_providers = [
+        route["provider"] for route in critic_route_sink if route.get("provider")
+    ]
+    prior_critic_actual_models = [
+        route["model"] for route in critic_route_sink if route.get("model")
+    ]
+    prior_critic_reported_obs = list(critic_reported_sink)
+    prior_critic_finish_reasons = [
+        route["finish_reason"] for route in critic_route_sink if route.get("finish_reason") is not None
+    ]
+    prior_critic_req_providers = [
+        route["requested_provider"] for route in critic_route_sink if route.get("requested_provider")
+    ]
+    prior_critic_req_models = [
+        route["requested_model"] for route in critic_route_sink if route.get("requested_provider")
+    ]
     if long_material_preparation is not None:
         try:
             result.note = render_long_material_markers(result.note, long_material_preparation)
+            eq_rendered = verify_preserved_spans(result.note, long_material_preparation.ranges)
             result.meta["long_material_mode"] = "cached"
             result.meta["preserved_material_count"] = len(long_material_preparation.ranges)
+            result.meta["literal_equivalence"] = eq_rendered
+            if not eq_rendered.get("passed"):
+                raise LongMaterialPlanError(
+                    "캐시 렌더 후 장문 원문 보전 블록 동등성 검사에 실패해 전체 원문 경로로 폴백합니다: "
+                    + ", ".join(eq_rendered.get("omissions", []))
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("장문 자료 marker 렌더 실패 → 기존 전체 원문 경로 재실행: %s", exc)
             # 폴백 입력은 반드시 marker가 없는 진짜 원문이어야 한다. compact
             # 본문을 그대로 다시 넣으면 원문 자료가 통째로 사라진 노트가 나온다.
-            return run_note_harness(
+            fb_result, fb_elapsed, fb_reported = run_note_harness(
                 long_material_fallback_transcript or original_transcript,
                 provider=provider,
                 model=model,
@@ -3345,9 +4371,112 @@ def run_note_harness(
                 allow_paid_fallback=allow_paid_fallback,
                 paid_context=paid_context,
                 long_material_preparation=None,
+                expected_preserved_ranges=long_material_preparation.ranges,
                 quality_fixture=quality_fixture,
                 timeline_source=timeline_source,
+                primary_source_text=(
+                    long_material_fallback_primary_source_text
+                    if long_material_fallback_primary_source_text is not None
+                    else primary_source_text
+                ),
+                enumeration_source_text=(
+                    long_material_fallback_enumeration_source_text
+                    if long_material_fallback_enumeration_source_text is not None
+                    else enumeration_source_text
+                ),
             )
+            fb_tokens = dict(fb_result.tokens)
+            fb_tokens["passes"] = [*prior_token_passes, *list(fb_tokens.get("passes", []))]
+            for tkey, prior_val in (
+                ("total_known", prior_total_known),
+                ("free_total", prior_free_total),
+                ("premium_total", prior_premium_total),
+            ):
+                cur_val = fb_tokens.get(tkey)
+                if prior_val is not None or cur_val is not None:
+                    fb_tokens[tkey] = (prior_val or 0) + (cur_val or 0)
+            fb_result.tokens = fb_tokens
+            fb_result.passes_run = [*prior_passes_run, *fb_result.passes_run]
+            fb_result.meta["writer_receipts"] = [
+                *prior_writer_receipts,
+                *list(fb_result.meta.get("writer_receipts", [])),
+            ]
+            if prior_writer_req_providers:
+                fb_result.meta["writer_requested_providers"] = [
+                    *prior_writer_req_providers,
+                    *list(fb_result.meta.get("writer_requested_providers", [])),
+                ]
+            if prior_writer_req_models:
+                fb_result.meta["writer_requested_models"] = [
+                    *prior_writer_req_models,
+                    *list(fb_result.meta.get("writer_requested_models", [])),
+                ]
+            if prior_writer_reported_obs or fb_result.meta.get("writer_model_reported_observations"):
+                merged_writer_obs = _observed_model_reported([
+                    *prior_writer_reported_obs,
+                    *list(fb_result.meta.get("writer_model_reported_observations", [])),
+                ])
+                fb_result.meta["writer_model_reported_observations"] = merged_writer_obs
+                fb_result.meta["writer_model_reported"] = aggregate_model_reported(merged_writer_obs)
+            fb_result.meta["critic_receipts"] = [
+                *prior_critic_receipts,
+                *list(fb_result.meta.get("critic_receipts", [])),
+            ]
+            if prior_critic_actual_providers or fb_result.meta.get("critic_actual_providers"):
+                fb_result.meta["critic_actual_providers"] = [
+                    *prior_critic_actual_providers,
+                    *list(fb_result.meta.get("critic_actual_providers", [])),
+                ]
+            if prior_critic_actual_models or fb_result.meta.get("critic_actual_models"):
+                fb_result.meta["critic_actual_models"] = [
+                    *prior_critic_actual_models,
+                    *list(fb_result.meta.get("critic_actual_models", [])),
+                ]
+            if prior_critic_reported_obs or fb_result.meta.get("critic_model_reported_observations"):
+                merged_critic_obs = _observed_model_reported([
+                    *prior_critic_reported_obs,
+                    *list(fb_result.meta.get("critic_model_reported_observations", [])),
+                ])
+                fb_result.meta["critic_model_reported_observations"] = merged_critic_obs
+                fb_result.meta["critic_model_reported"] = aggregate_model_reported(merged_critic_obs)
+            if prior_critic_finish_reasons or fb_result.meta.get("critic_finish_reasons"):
+                fb_result.meta["critic_finish_reasons"] = [
+                    *prior_critic_finish_reasons,
+                    *list(fb_result.meta.get("critic_finish_reasons", [])),
+                ]
+            if prior_critic_req_providers or fb_result.meta.get("critic_requested_providers"):
+                fb_result.meta["critic_requested_providers"] = [
+                    *prior_critic_req_providers,
+                    *list(fb_result.meta.get("critic_requested_providers", [])),
+                ]
+            if prior_critic_req_models or fb_result.meta.get("critic_requested_models"):
+                fb_result.meta["critic_requested_models"] = [
+                    *prior_critic_req_models,
+                    *list(fb_result.meta.get("critic_requested_models", [])),
+                ]
+            merged_reported = aggregate_model_reported(
+                _observed_model_reported([*model_reported_sink, fb_reported])
+            )
+            return fb_result, elapsed + fb_elapsed, merged_reported
+    elif expected_preserved_ranges:
+        eq_fallback = verify_preserved_spans(result.note, expected_preserved_ranges)
+        result.meta["long_material_mode"] = "fallback"
+        result.meta["preserved_material_count"] = len(expected_preserved_ranges)
+        result.meta["literal_equivalence"] = eq_fallback
+        result.meta["literal_artifacts"] = f"{eq_fallback['matched_count']}/{eq_fallback['expected_count']}"
+        if not eq_fallback["passed"]:
+            for item in eq_fallback["items"]:
+                if item["status"] != "matched":
+                    result.findings.append(
+                        Finding(
+                            "preserved_material_truncation",
+                            f"장문 원문 보전 블록 동등성 실패({item['status']}): {item['label']} "
+                            f"({item['observed_chars']}/{item['expected_chars']}자)",
+                            str(item["id"]),
+                        )
+                    )
+            result.verified = False
+            result.meta["verified"] = False
     model_reported = aggregate_model_reported(model_reported_sink)
     # The final note body comes from the last writer response (synthesis or
     # repair), never from a critic.  Header provenance therefore uses that
@@ -3373,10 +4502,49 @@ def run_note_harness(
     result.meta["writer_requested_models"] = [
         route["requested_model"] for route in generation_route_sink if route.get("requested_provider")
     ] or [model]
+    result.meta["writer_model_reported"] = aggregate_model_reported(writer_reported_sink)
+    result.meta["writer_model_reported_observations"] = list(writer_reported_sink)
+    result.meta["writer_finish_reason"] = (
+        final_generation_route.get("finish_reason") if final_generation_route else None
+    )
+    result.meta["writer_receipts"] = [dict(route) for route in generation_route_sink]
     final_critic_route = critic_route_sink[-1] if critic_route_sink else None
+    critic_ran = bool(critic_route_sink or critic_reported_sink or "critic" in result.passes_run)
+    result.meta["critic_fallback_policy"] = "disabled" if not allow_critic_fallback else "enabled"
+    result.meta["critic_configured_provider"] = (
+        str(critic_provider)
+        if (profile == "default" and critic_provider is not None and critic_model is not None)
+        else None
+    )
+    result.meta["critic_configured_model"] = (
+        str(critic_model)
+        if (profile == "default" and critic_provider is not None and critic_model is not None)
+        else None
+    )
     result.meta["critic_actual_provider"] = (
         final_critic_route["provider"] if final_critic_route else None
     )
+    result.meta["critic_actual_model"] = (
+        final_critic_route["model"] if final_critic_route else None
+    )
+    result.meta["critic_actual_providers"] = [
+        route["provider"] for route in critic_route_sink if route.get("provider")
+    ]
+    result.meta["critic_actual_models"] = [
+        route["model"] for route in critic_route_sink if route.get("model")
+    ]
+    result.meta["critic_model_reported"] = (
+        aggregate_model_reported(critic_reported_sink) if critic_ran else None
+    )
+    result.meta["critic_model_reported_observations"] = list(critic_reported_sink)
+    result.meta["critic_finish_reason"] = (
+        final_critic_route.get("finish_reason") if final_critic_route else None
+    )
+    result.meta["critic_finish_reasons"] = [
+        route["finish_reason"]
+        for route in critic_route_sink
+        if route.get("finish_reason") is not None
+    ]
     result.meta["critic_requested_provider"] = (
         final_critic_route["requested_provider"] if final_critic_route else None
     )
@@ -3389,6 +4557,7 @@ def run_note_harness(
     result.meta["critic_requested_models"] = [
         route["requested_model"] for route in critic_route_sink if route.get("requested_provider")
     ]
+    result.meta["critic_receipts"] = [dict(route) for route in critic_route_sink]
     # round-16 계약 §3.2.2 — note_harness.py(Forbidden)를 수정하지 않고
     # 이 계층에서 meta에 additive하게 arbiter provenance를 얹는다.
     result.meta["arbiter_source"] = _extract_arbiter_source(arbiter_audit_sink)
@@ -3443,6 +4612,16 @@ def build_merged_header(
     source_enumeration = meta.get("source_enumeration", "0/0")
     grounding_flags = meta.get("grounding_flags", 0)
     grounding_repair_attempted = meta.get("grounding_repair_attempted", 0)
+    raw_block_densities = meta.get("source_block_densities")
+    block_density_lines: list[str] = []
+    if isinstance(raw_block_densities, Mapping) and raw_block_densities:
+        formatted_densities = ", ".join(
+            f"{key}={sanitize_header_value(raw_block_densities[key], field_name='source_block_densities')}"
+            for key in ("body", "author_comments", "ocr")
+            if key in raw_block_densities
+        )
+        if formatted_densities:
+            block_density_lines.append(f"source_block_densities: {formatted_densities}")
     tokens = result.tokens
 
     # round-06 G5 P1-4: usage measured/estimated 구분을 헤더에 노출한다(단일
@@ -3474,6 +4653,7 @@ def build_merged_header(
         f"source_enumeration: {sanitize_header_value(source_enumeration, field_name='source_enumeration')}",
         f"ts_verified: {ts_verified}/{ts_total} (removed: {ts_removed})",
         f"grounding_flags: {grounding_flags} (repair_attempted: {grounding_repair_attempted})",
+        *block_density_lines,
         f"passes_run: {result.passes_run}",
         f"tokens_total_known: {tokens.get('total_known')}",
         f"tokens_free_total: {tokens.get('free_total')}",
@@ -3512,8 +4692,210 @@ def build_merged_header(
     return "\n".join(lines)
 
 
+def build_run_metadata(
+    result: HarnessResult,
+    *,
+    provider: str,
+    model: str,
+    model_reported: str,
+    requested_provider: str | None = None,
+    requested_model: str | None = None,
+    source: str,
+    platform: str,
+    transcript_label: str,
+    elapsed_seconds: float,
+    char_count: int,
+    profile: str,
+    source_kind: str = "transcript",
+    generator_route: str = "transcript-default",
+    source_char_count: int | None = None,
+    arbiter_source: str = "none",
+    paid_fallback_policy: str = "disabled",
+    paid_fallback_used: bool = False,
+    collection_status_headers: Mapping[str, object] | None = None,
+    collection_status_surfaced: str = "header-only",
+    collection_status_line_ids: Sequence[str] | None = None,
+    generation_mode: str = "standard",
+    fallback_from_mode: str | None = None,
+    fallback_approved: bool | None = None,
+    critic_status: str | None = None,
+    critic_disposition: str | None = None,
+    report_only_findings: Sequence[Mapping[str, Any]] | None = None,
+    repaired_findings: Sequence[Mapping[str, Any]] | None = None,
+    critic_exhausted_reason: str | None = None,
+    subscription_approval: Mapping[str, Any] | None = None,
+    usage_comparison: Mapping[str, Any] | None = None,
+    input_transmission: Mapping[str, Any] | None = None,
+    critic_input_transmission: Mapping[str, Any] | None = None,
+    codex_luna_m5_m6: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """외부 실행 기록(`notefactory-run-record/v1`)의 `fields`와 `diagnostics`를 조립한다."""
+    meta = result.meta
+    completeness = meta.get("completeness")
+    ts_total = int(meta.get("ts_total", 0) or 0)
+    ts_verified = int(meta.get("ts_verified", 0) or 0)
+    ts_removed = int(meta.get("ts_removed", 0) or 0)
+    literal_artifacts = str(meta.get("literal_artifacts", "0/0"))
+    source_urls = str(meta.get("source_urls", "0/0"))
+    source_enumeration = str(meta.get("source_enumeration", "0/0"))
+    grounding_flags = int(meta.get("grounding_flags", 0) or 0)
+    grounding_repair_attempted = int(meta.get("grounding_repair_attempted", 0) or 0)
+
+    raw_block_densities = meta.get("source_block_densities")
+    structured_densities: dict[str, str] | None = None
+    formatted_densities = ""
+    if isinstance(raw_block_densities, Mapping) and raw_block_densities:
+        structured_densities = {
+            key: str(raw_block_densities[key])
+            for key in ("body", "author_comments", "ocr")
+            if key in raw_block_densities
+        }
+        if structured_densities:
+            formatted_densities = ", ".join(
+                f"{key}={val}" for key, val in structured_densities.items()
+            )
+        else:
+            structured_densities = None
+
+    tokens = result.tokens
+    any_estimated = any(p.get("estimated") for p in tokens.get("passes", []))
+    status_headers = collection_status_headers or {}
+
+    fields: dict[str, Any] = {
+        "completeness": completeness,
+        "literal_artifacts": literal_artifacts,
+        "source_urls": source_urls,
+        "source_enumeration": source_enumeration,
+        "ts_verified": f"{ts_verified}/{ts_total} (removed: {ts_removed})",
+        "grounding_flags": f"{grounding_flags} (repair_attempted: {grounding_repair_attempted})",
+    }
+    if formatted_densities:
+        fields["source_block_densities"] = formatted_densities
+
+    fields.update(
+        {
+            "passes_run": list(result.passes_run),
+            "tokens_total_known": tokens.get("total_known"),
+            "tokens_free_total": tokens.get("free_total"),
+            "tokens_premium_total": tokens.get("premium_total"),
+            "tokens_any_estimated": bool(any_estimated),
+            "verified": bool(result.verified),
+            "provider": str(provider),
+            "model": str(model),
+            "model_reported": str(model_reported),
+            "writer_model_reported": str(meta.get("writer_model_reported") or model_reported),
+            "requested_provider": str(requested_provider or provider),
+            "requested_model": str(requested_model or model),
+            "critic_provider": meta.get("critic_actual_provider"),
+            "critic_model": meta.get("critic_actual_model"),
+            "critic_model_reported": meta.get("critic_model_reported"),
+            "critic_finish_reason": meta.get("critic_finish_reason"),
+            "critic_requested_provider": (
+                meta.get("critic_requested_provider") or meta.get("critic_configured_provider")
+            ),
+            "critic_requested_model": (
+                meta.get("critic_requested_model") or meta.get("critic_configured_model")
+            ),
+            "critic_fallback_policy": str(meta.get("critic_fallback_policy") or "enabled"),
+            "source": str(source),
+            "platform": str(platform),
+            "transcript_label": str(transcript_label),
+        }
+    )
+
+    for field_name in _COLLECTION_HEADER_FIELD_ORDER:
+        if field_name == "transcript_label":
+            continue
+        if field_name not in status_headers:
+            continue
+        fields[field_name] = status_headers[field_name]
+
+    fields.update(
+        {
+            "collection_status_surfaced": str(collection_status_surfaced),
+            "collection_status_canonical": "run_json",
+            "elapsed_seconds": round(float(elapsed_seconds), 1),
+            "char_count": int(char_count),
+            "profile": str(profile),
+            "source_kind": str(source_kind),
+            "generator_route": str(generator_route),
+            "source_char_count": int(
+                source_char_count if source_char_count is not None else char_count
+            ),
+            "arbiter_source": str(arbiter_source),
+            "paid_fallback_policy": str(paid_fallback_policy),
+            "paid_fallback_used": bool(paid_fallback_used),
+        }
+    )
+
+    if meta.get("long_material_mode") is not None:
+        fields["long_material_mode"] = str(meta["long_material_mode"])
+    if isinstance(meta.get("literal_equivalence"), Mapping):
+        fields["literal_equivalence_passed"] = bool(meta["literal_equivalence"].get("passed"))
+
+    fields["generation_mode"] = str(generation_mode)
+    if fallback_from_mode is not None:
+        fields["fallback_from_mode"] = str(fallback_from_mode)
+    if fallback_approved is not None:
+        fields["fallback_approved"] = bool(fallback_approved)
+    if critic_status is not None:
+        fields["critic_status"] = str(critic_status)
+    if critic_disposition is not None:
+        fields["critic_disposition"] = str(critic_disposition)
+    if subscription_approval is not None:
+        fields["subscription_approval"] = dict(subscription_approval)
+
+    diagnostics: dict[str, Any] = {
+        "ts_total": ts_total,
+        "ts_verified": ts_verified,
+        "ts_removed": ts_removed,
+        "grounding_flags": grounding_flags,
+        "grounding_repair_attempted": grounding_repair_attempted,
+        "source_block_densities": structured_densities,
+        "stt_normalizations": list(meta.get("stt_normalizations") or []),
+        "critic_findings": list(meta.get("critic_findings") or []),
+        "qualifier_misses": list(meta.get("qualifier_misses") or []),
+        "repair_iterations": list(meta.get("repair_iterations") or []),
+        "writer_receipts": list(meta.get("writer_receipts") or []),
+        "critic_receipts": list(meta.get("critic_receipts") or []),
+    }
+    if collection_status_line_ids is not None:
+        diagnostics["collection_status_line_ids"] = list(collection_status_line_ids)
+    if isinstance(meta.get("literal_equivalence"), Mapping):
+        diagnostics["literal_equivalence"] = dict(meta["literal_equivalence"])
+    if meta.get("writer_source_sha256") is not None:
+        diagnostics["writer_source_sha256"] = str(meta["writer_source_sha256"])
+    if meta.get("critic_source_sha256") is not None:
+        diagnostics["critic_source_sha256"] = str(meta["critic_source_sha256"])
+    if isinstance(meta.get("critic_grounding_filter"), Mapping):
+        diagnostics["critic_grounding_filter"] = dict(meta["critic_grounding_filter"])
+    if isinstance(meta.get("critic_split"), Mapping):
+        diagnostics["critic_split"] = dict(meta["critic_split"])
+    if report_only_findings is not None:
+        diagnostics["report_only_findings"] = [dict(item) for item in report_only_findings]
+    if repaired_findings is not None:
+        diagnostics["repaired_findings"] = [dict(item) for item in repaired_findings]
+    if critic_exhausted_reason is not None:
+        diagnostics["critic_exhausted_reason"] = str(critic_exhausted_reason)
+    if usage_comparison is not None:
+        diagnostics["usage_comparison"] = dict(usage_comparison)
+    if input_transmission is not None:
+        diagnostics["input_transmission"] = dict(input_transmission)
+    if critic_input_transmission is not None:
+        diagnostics["critic_input_transmission"] = dict(critic_input_transmission)
+    if codex_luna_m5_m6 is not None:
+        diagnostics["codex_luna_m5_m6"] = dict(codex_luna_m5_m6)
+    return fields, diagnostics
+
+
+def write_note_file(path: Path, *, body: str) -> None:
+    """주석 헤더 없이 순수 노트 본문만 파일로 쓴다(부모 디렉토리 자동 생성)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+
+
 def write_merged_note_file(path: Path, *, header: str, body: str) -> None:
-    """병합 헤더 + 노트 본문을 파일로 쓴다(부모 디렉토리 자동 생성)."""
+    """레거시 병합 헤더 + 노트 본문 작성 헬퍼."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(header + body, encoding="utf-8")
 
@@ -3686,6 +5068,85 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="벤치 전용 사례별 원문 보전 계약 JSON. synthesis·gate·repair 전체에 적용합니다.",
     )
+    parser.add_argument(
+        "--mode",
+        choices=_VALID_GENERATION_MODES,
+        default="standard",
+        help=(
+            "노트 생성 모드: standard(일반품질, 기본값 — 현행 무료 풀·장문 보전·전사 분할 유지) | "
+            "high_quality(고품질 — 1-shot 무분할 쓰기·일일 20회 태평양 자정 한도·검수 뒤 조건이 맞으면 수리 1회) | "
+            "subscription(구독 — 이 버전에서는 막혀 있음)."
+        ),
+    )
+    parser.add_argument(
+        "--approve-standard-fallback",
+        action="store_true",
+        help="고품질 일일 20회 소진 시 일반품질 모드 전환을 명시 승인합니다.",
+    )
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="비대화형 실행(배치 등): 고품질 20회 소진 시 대화형 질의 없이 즉시 정지합니다.",
+    )
+    subscription_group = parser.add_argument_group(
+        "구독 모드(이 버전에서는 막혀 있음)",
+        "--mode subscription은 안내를 내고 종료 코드 1로 끝나며, 아래 옵션은 효과가 없습니다.",
+    )
+    subscription_group.add_argument(
+        "--subscription-vendor",
+        default=DEFAULT_SUBSCRIPTION_VENDOR,
+        help=f"구독 모드 벤더(기본 {DEFAULT_SUBSCRIPTION_VENDOR}).",
+    )
+    subscription_group.add_argument(
+        "--subscription-model",
+        default=DEFAULT_SUBSCRIPTION_MODEL,
+        help=f"구독 모드 모델(기본 {DEFAULT_SUBSCRIPTION_MODEL}).",
+    )
+    subscription_group.add_argument(
+        "--subscription-critic-policy",
+        choices=VALID_SUBSCRIPTION_CRITIC_POLICIES,
+        default=DEFAULT_SUBSCRIPTION_CRITIC_POLICY,
+        help=f"구독 모드 검수 정책(기본 {DEFAULT_SUBSCRIPTION_CRITIC_POLICY}).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approval-text",
+        default=None,
+        help="구독 모드 실행에 대한 사용자 승인 발화 원문(없으면 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approved-at",
+        default=None,
+        help="구독 모드 사용자 승인 시각(ISO-8601, 없으면 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approved-vendor",
+        default=None,
+        help="승인된 구독 벤더(실행 요청 벤더와 불일치 시 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-approved-model",
+        default=None,
+        help="승인된 구독 모델(실행 요청 모델과 불일치 시 호출 0회 정지).",
+    )
+    subscription_group.add_argument(
+        "--subscription-max-notes",
+        type=int,
+        default=1,
+        help="구독 모드 사용자 승인 최대 편 수(기본 1).",
+    )
+    subscription_group.add_argument(
+        "--subscription-estimate-only",
+        action="store_true",
+        help="구독 모드에서 모델 호출 0회로 실행 전 예상치와 현재 남은 사용량만 출력합니다.",
+    )
+    parser.add_argument(
+        "--recollect-list",
+        default=None,
+        help=(
+            "수집 상태가 challenge/failed인 입력을 기록할 재수집 목록 JSONL 경로. "
+            "미지정 시 --out/recollect.jsonl(볼트 모드에서는 사용자 runs 디렉터리)에 저장합니다."
+        ),
+    )
     return parser
 
 
@@ -3796,6 +5257,870 @@ def _warn_if_models_dead() -> None:
         )
 
 
+def _extract_report_only_critic_findings(result: HarnessResult) -> list[dict[str, Any]]:
+    """하네스 결과에서 `report_only` 진단용 검수 지적 목록을 추출한다."""
+    raw = result.meta.get("critic_findings")
+    if isinstance(raw, list) and raw:
+        items: list[dict[str, Any]] = []
+        for entry in raw:
+            if isinstance(entry, Mapping):
+                items.append(dict(entry))
+        if items:
+            return items
+    extracted: list[dict[str, Any]] = []
+    for finding in result.findings:
+        if finding.kind in {"grounding", "ungrounded", "uncertain", "critic"}:
+            extracted.append(
+                {
+                    "claim": str(finding.excerpt or finding.detail),
+                    "verdict": str(finding.kind),
+                    "evidence": str(finding.detail),
+                }
+            )
+    return extracted
+
+
+def _run_high_quality_mode(
+    args: argparse.Namespace,
+    data: dict[str, Any],
+    *,
+    quota_store: QuotaStore | None = None,
+    now_utc: Any = None,
+    input_fn: Callable[[str], str] | None = None,
+) -> Path | None:
+    """고품질 모드(Mode 1) 실행기.
+
+    불변식:
+    - 1-shot 단일 쓰기(`plan=False`, Flash 필터링 0, 전사 분할 0,
+      `long_material` 마커 치환 0, 타 모델 쓰기 폴백 0).
+    - 태평양 자정 기준 당일 20회 도달 시 호출 `0회` 정지 + 정확한 안내 문구 출력:
+      승인 시 `None`을 반환해 호출자 `run()`이 일반품질 모드로 전환하고,
+      미승인/비대화형 시 `HighQualityQuotaDeclinedError` (exit 4)를 발생시킨다.
+    - 수리는 최대 1회(`repair_budget=1`): 게이트 지적이나 원문 대조로 확인된 검수 지적(확정, 또는
+      몰려 있는 경계 지적)이 있을 때만 하고, 하루 20회 한도에서 1회를 더 쓴다. 한도가 없으면 수리하지
+      않고 `critic_status="report_only_quota_exhausted"`, `verified=False`로 남긴다.
+    - 수리로 이어지지 않은 경계 지적은 고치지 않고 `diagnostics["report_only_findings"]`에 적고 화면에 알린다.
+    - 전 검수 슬롯 소진/실패 시 무료 풀 대체 금지, `verified=False`,
+      `critic_status="exhausted_no_fallback"` 기록 및 사용자 화면 표시.
+    """
+    hq_cfg = load_high_quality_config(env_file=ENV_FILE)
+    store = quota_store or QuotaStore()
+    writer_available, used_count = store.can_use_writer(
+        hq_cfg.writer.route_key,
+        daily_limit=hq_cfg.writer_daily_limit,
+        now_utc=now_utc,
+    )
+    if not writer_available:
+        approved = _prompt_standard_fallback_consent(args, input_fn=input_fn)
+        if approved:
+            return None
+        raise HighQualityQuotaDeclinedError(
+            f"{HIGH_QUALITY_EXHAUSTED_PROMPT} (당일 사용량 {used_count}/{hq_cfg.writer_daily_limit}, 미승인/비대화형 정지)"
+        )
+
+    collection_status = assess_collection_status(data)
+    source_kind, content_source_text, transcript = build_note_source(
+        data, collection_status=collection_status
+    )
+    requested_source_kind = getattr(args, "source_kind", None)
+    if requested_source_kind is not None and requested_source_kind != source_kind:
+        raise NotePipeError(
+            f"--source-kind={requested_source_kind!r}가 입력 JSON의 실제 source_kind="
+            f"{source_kind!r}와 다릅니다."
+        )
+
+    output_path = resolve_output_path(
+        args, provider=hq_cfg.writer.provider, model=hq_cfg.writer.model
+    )
+    prompts_dir = resolve_prompts_dir(source_kind)
+    one_shot_prompt = build_one_shot_synthesis_prompt(source_kind)
+
+    # 쓰기 호출 직전 선차감(+1) — 호출 실패·타임아웃도 일일 실제 요청으로 계수
+    try:
+        store.record_writer_attempt_before_call(
+            hq_cfg.writer.route_key,
+            daily_limit=hq_cfg.writer_daily_limit,
+            now_utc=now_utc,
+        )
+    except HighQualityQuotaExhaustedError as exc:
+        approved = _prompt_standard_fallback_consent(args, input_fn=input_fn)
+        if approved:
+            return None
+        raise HighQualityQuotaDeclinedError(str(exc)) from exc
+
+    writer_client = build_harness_client(
+        provider=hq_cfg.writer.provider,
+        model=hq_cfg.writer.model,
+        fallback_scope="none",
+        paid_fallback_route=None,
+    )
+    writer_client = _RouteEvidenceClient(writer_client, role="writer")
+
+    model_reported_sink: list[str] = []
+    writer_reported_sink: list[str] = []
+    critic_reported_sink: list[str] = []
+    generation_route_sink: list[dict[str, Any]] = []
+    critic_route_sink: list[dict[str, Any]] = []
+    critic_state: dict[str, Any] = {"status": "completed", "reason": None, "slot_reasons": []}
+
+    generate_fn = _wrap_generate_fn_capturing_model_reported(
+        make_generate_fn(writer_client),
+        model_reported_sink,
+        generation_route_sink,
+        role_reported_sink=writer_reported_sink,
+    )
+    critic_fn = _make_high_quality_critic_fn(
+        hq_cfg.critic_slots,
+        quota_store=store,
+        prompts_dir=prompts_dir,
+        critic_state=critic_state,
+        critic_route_sink=critic_route_sink,
+        critic_reported_sink=critic_reported_sink,
+        model_reported_sink=model_reported_sink,
+        now_utc=now_utc,
+    )
+
+    timeline_source = extract_transcript(data) if source_kind == "transcript" else None
+    primary_source_text = None
+    enumeration_source_text = None
+    if source_kind == "text_post":
+        parts = _build_text_post_bundle(data)
+        primary_source_text = parts.primary_text
+        enumeration_source_text = parts.enumeration_text
+
+    def _try_reserve_repair_quota(
+        _gate_findings: list[Any], _critic_findings: list[dict[str, Any]]
+    ) -> bool:
+        if critic_state.get("status") == "exhausted_no_fallback":
+            return False
+        avail, _used = store.can_use_writer(
+            hq_cfg.writer.route_key,
+            daily_limit=hq_cfg.writer_daily_limit,
+            now_utc=now_utc,
+        )
+        if not avail:
+            return False
+        try:
+            store.record_writer_attempt_before_call(
+                hq_cfg.writer.route_key,
+                daily_limit=hq_cfg.writer_daily_limit,
+                now_utc=now_utc,
+            )
+        except HighQualityQuotaExhaustedError:
+            return False
+        return True
+
+    started_at = time.monotonic()
+    try:
+        result = run_harness(
+            transcript,
+            generate_fn,
+            plan=False,
+            critic_fn=critic_fn,
+            repair_budget=1,
+            prompts_dir=prompts_dir,
+            synthesis_prompt_override=one_shot_prompt,
+            require_source_block_densities=(
+                source_kind == "text_post" and _has_assembled_text_post_blocks(transcript)
+            ),
+            timeline_source=timeline_source,
+            primary_source_text=primary_source_text,
+            enumeration_source_text=enumeration_source_text,
+            enable_grounded_critic_filter=True,
+            enable_long_doc_split_critic=True,
+            can_run_repair_fn=_try_reserve_repair_quota,
+        )
+    except TruncationSuspectedError as exc:
+        raise TruncatedNoteError(f"하네스 패스 실행 실패(truncated): {exc}") from exc
+    except HarnessError as exc:
+        raise NotePipeError(f"하네스 실행 실패: {exc}") from exc
+    elapsed_seconds = time.monotonic() - started_at
+
+    # 1-shot(및 조건부 1회 수리) 사후 단독 백틱 URL 안전 해제(코드 펜스 내부 무변경)
+    result.note = unwrap_standalone_backtick_urls(result.note)
+    text = result.note
+    char_count = len(text)
+    if char_count == 0:
+        raise NotePipeError(
+            f"고품질 모드 산출 노트가 비어 있습니다(provider={hq_cfg.writer.provider} "
+            f"model={hq_cfg.writer.model}). 노트를 생성하지 않습니다."
+        )
+
+    final_gen = generation_route_sink[-1] if generation_route_sink else None
+    final_critic = critic_route_sink[-1] if critic_route_sink else None
+    result.meta["actual_provider"] = final_gen["provider"] if final_gen else hq_cfg.writer.provider
+    result.meta["actual_model"] = final_gen["model"] if final_gen else hq_cfg.writer.model
+    result.meta["writer_model_reported"] = aggregate_model_reported(writer_reported_sink)
+    result.meta["writer_receipts"] = [dict(r) for r in generation_route_sink]
+    result.meta["critic_actual_provider"] = final_critic["provider"] if final_critic else None
+    result.meta["critic_actual_model"] = final_critic["model"] if final_critic else None
+    result.meta["critic_model_reported"] = (
+        aggregate_model_reported(critic_reported_sink) if critic_reported_sink else None
+    )
+    result.meta["critic_receipts"] = [dict(r) for r in critic_route_sink]
+    result.meta["critic_fallback_policy"] = "high_quality_slots_only"
+    model_reported = aggregate_model_reported(model_reported_sink)
+
+    verified_ungrounded = list(result.meta.get("verified_ungrounded_findings") or [])
+    verified_uncertain = list(result.meta.get("verified_uncertain_findings") or [])
+    repair_ran = any(p == "repair" for p in result.passes_run)
+    repair_skipped_reason = result.meta.get("repair_skipped_reason")
+
+    report_only_findings: list[dict[str, Any]] = []
+    repaired_findings: list[dict[str, Any]] | None = None
+    exhausted_reason: str | None = None
+    critic_disposition = "grounded_filter_clean"
+
+    if critic_state.get("status") == "exhausted_no_fallback":
+        critic_status = "exhausted_no_fallback"
+        critic_disposition = "report_only"
+        exhausted_reason = str(critic_state.get("reason") or "all_critic_slots_exhausted")
+        result.verified = False
+        result.meta["verified"] = False
+        print(
+            "[고품질 검수 미실행 — 설정된 고품질 검수 한도 소진/실패 (무료 풀 자동 대체 안 함, verified=False)]\n"
+            f"  사유: {exhausted_reason}",
+            file=sys.stderr,
+        )
+    elif repair_skipped_reason == "quota_exhausted":
+        critic_status = "report_only_quota_exhausted"
+        critic_disposition = "report_only"
+        report_only_findings = list(verified_ungrounded)
+        result.verified = False
+        result.meta["verified"] = False
+        print(_format_quota_exhausted_repair_findings(report_only_findings), file=sys.stderr)
+    elif repair_ran and verified_ungrounded:
+        critic_status = "repaired"
+        critic_disposition = "grounded_repair_1shot"
+        repaired_findings = list(verified_ungrounded)
+        if verified_uncertain:
+            report_only_findings = list(verified_uncertain)
+            print(_format_uncertain_warning_findings(verified_uncertain), file=sys.stderr)
+    elif verified_uncertain:
+        critic_status = "completed_with_uncertain_warning"
+        critic_disposition = "grounded_filter_uncertain_warning"
+        report_only_findings = list(verified_uncertain)
+        print(_format_uncertain_warning_findings(verified_uncertain), file=sys.stderr)
+    else:
+        critic_status = "completed"
+        critic_disposition = "grounded_filter_clean"
+
+    transcript_label = collection_status.header_values["transcript_label"]
+    collection_status_surfaced = (
+        "source+header" if transcript != content_source_text else "header-only"
+    )
+    run_fields, run_diagnostics = build_run_metadata(
+        result,
+        provider=str(result.meta["actual_provider"]),
+        model=str(result.meta["actual_model"]),
+        model_reported=model_reported,
+        requested_provider=hq_cfg.writer.provider,
+        requested_model=hq_cfg.writer.model,
+        source=data.get("source", "unknown"),
+        platform=data.get("platform", "unknown"),
+        transcript_label=transcript_label,
+        elapsed_seconds=elapsed_seconds,
+        char_count=char_count,
+        profile="high_quality_1shot",
+        source_kind=source_kind,
+        generator_route="high-quality-1shot",
+        source_char_count=len(content_source_text),
+        arbiter_source="none",
+        paid_fallback_policy="disabled",
+        paid_fallback_used=False,
+        collection_status_headers=collection_status.header_values,
+        collection_status_surfaced=collection_status_surfaced,
+        collection_status_line_ids=collection_status.line_ids,
+        generation_mode="high_quality",
+        critic_status=critic_status,
+        critic_disposition=critic_disposition,
+        report_only_findings=report_only_findings,
+        repaired_findings=repaired_findings,
+        critic_exhausted_reason=exhausted_reason,
+    )
+
+    if args.vault and output_path.exists():
+        raise NotePipeError(
+            f"--vault 대상 파일이 하네스 실행 중 생성됐습니다(덮어쓰기 절대 금지): "
+            f"{output_path}. --name으로 다른 파일명을 지정하세요."
+        )
+
+    inflation_finding = (
+        check_inflation_ratio(content_source_text, text)
+        if source_kind == "text_post"
+        else None
+    )
+    if inflation_finding is not None:
+        run_fields["verified"] = False
+        run_diagnostics["blocking_failure"] = {
+            "kind": inflation_finding.kind,
+            "detail": inflation_finding.detail,
+        }
+
+    write_note_file(output_path, body=text)
+    write_run_record(
+        output_path,
+        fields=run_fields,
+        diagnostics=run_diagnostics,
+        explicit_vault=bool(args.vault),
+    )
+
+    if inflation_finding is not None:
+        raise InflationDetectedError(
+            f"팽창률 게이트 실패({inflation_finding.kind}): {inflation_finding.detail}. "
+            f"노트: {output_path}"
+        )
+    return output_path
+
+
+def _run_subscription_mode(
+    args: argparse.Namespace,
+    data: dict[str, Any],
+    *,
+    snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    agy_cli_fn: Callable[[], dict[str, Any]] | None = None,
+    quota_store: QuotaStore | None = None,
+    now_utc: Any = None,
+    ag_rpc_post_fn: Callable[[str, Mapping[str, Any]], tuple[int, dict[str, Any]]] | None = None,
+    ag_brain_dir: Path | None = None,
+) -> Path:
+    """구독 모드(Mode 3) 실행기.
+
+    불변식:
+    - 기본 OFF, 타 모드 실패·한도 소진 시 자동 전환 `0회`.
+    - 영구 차단 모델(중간/상위 모델)·비활성 슬롯·미승인·모델별 실제 컨텍스트 상한
+      (claude 200,000 / codex 475,000 / agy 1,000,000 tokens, 예약분 제외)
+      초과 시 모든 RPC·CLI 호출 `0회` 즉시 정지.
+    - AG 경로 `<= 180 KB`는 기존 `second-opinion` `dispatch.mjs` CLI(`D-14`)를 유지하고,
+      `> 180 KB`(또는 `NOTEFACTORY_AG_TRANSPORT=cascade`)는 분할·파일 넘기기 없이
+      `CreateConversation` + `SendUserCascadeMessage`(`maxTokensPerUserInputStep` 상향)로
+      단일 전송 후 `transcript_full.jsonl`의 `USER_INPUT` 바이트를 대조한다.
+    - 입력 절단 감지 시 정상 `.md`를 저장하지 않고 `write_failed_run_record()`로 `.run.json`에
+      실패 감사 기록을 남긴 뒤 `TruncatedNoteError`로 non-zero 실패한다.
+    """
+    vendor = str(getattr(args, "subscription_vendor", DEFAULT_SUBSCRIPTION_VENDOR) or DEFAULT_SUBSCRIPTION_VENDOR)
+    model = str(getattr(args, "subscription_model", DEFAULT_SUBSCRIPTION_MODEL) or DEFAULT_SUBSCRIPTION_MODEL)
+    critic_policy = str(
+        getattr(args, "subscription_critic_policy", DEFAULT_SUBSCRIPTION_CRITIC_POLICY)
+        or DEFAULT_SUBSCRIPTION_CRITIC_POLICY
+    )
+    estimate_only = bool(getattr(args, "subscription_estimate_only", False))
+
+    # 1. 허용 레지스트리 및 영구 차단 검증(호출 0회 fail-fast)
+    spec = resolve_subscription_model(vendor, model)
+
+    # 2. 원문 조립(무필터·무분할·무마커) 및 1-shot 합성 프롬프트 조립
+    collection_status = assess_collection_status(data)
+    source_kind, content_source_text, transcript = build_note_source(
+        data, collection_status=collection_status
+    )
+    requested_source_kind = getattr(args, "source_kind", None)
+    if requested_source_kind is not None and requested_source_kind != source_kind:
+        raise NotePipeError(
+            f"--source-kind={requested_source_kind!r}가 입력 JSON의 실제 source_kind="
+            f"{source_kind!r}와 다릅니다."
+        )
+    prompts_dir = resolve_prompts_dir(source_kind)
+    one_shot_prompt = build_one_shot_synthesis_prompt(source_kind)
+
+    # 3. 모델별 실제 컨텍스트 상한 방어(호출 0회 정지)
+    assembled_brief = compose_subscription_brief_text(one_shot_prompt, transcript)
+    limit_info = check_subscription_context_limit(
+        spec.vendor,
+        source_text=transcript,
+        assembled_brief_text=assembled_brief,
+        spec=spec,
+        content_source_chars=len(content_source_text),
+    )
+    use_ag_cascade = bool(limit_info["use_ag_cascade"])
+
+    # 4. 실시간 현재 남은 사용량 조회(Claude 429 내성·AGY CLI 폴백·그 외 fail-closed)
+    usage_before = fetch_subscription_vendor_usage(
+        spec.vendor,
+        snapshot_fn=snapshot_fn,
+        agy_cli_fn=agy_cli_fn,
+    )
+
+    # 5. 실행 전 예상치 산출 및 제시(쓰기+검수 합산 기준, >150KB 분할 검수 최대 3회 반영)
+    estimate = estimate_subscription_run(
+        [len(transcript)],
+        spec=spec,
+        critic_policy=critic_policy,
+        usage_snapshot=usage_before,
+        source_bytes=[limit_info["source_utf8_bytes"]],
+    )
+    print(format_subscription_estimate(estimate), file=sys.stderr)
+    if estimate_only:
+        raise SubscriptionEstimateOnlyNotice("구독 모드 사전 예상치 출력 완료(호출 0회).")
+
+    # 6. 사용자 승인 엄격 검증(미승인·불일치·편 수 초과 시 호출 0회 정지)
+    raw_max_notes = getattr(args, "subscription_max_notes", None)
+    resolved_max_notes = 1 if raw_max_notes is None else int(raw_max_notes)
+    approval: SubscriptionApproval = validate_subscription_approval(
+        spec=spec,
+        approval_text=getattr(args, "subscription_approval_text", None),
+        approved_at=getattr(args, "subscription_approved_at", None),
+        approved_vendor=getattr(args, "subscription_approved_vendor", None),
+        approved_model=getattr(args, "subscription_approved_model", None),
+        max_notes=resolved_max_notes,
+        requested_notes=1,
+        critic_policy=critic_policy,
+    )
+
+    # 7. 출력 경로 사전 검증
+    output_path = resolve_output_path(args, provider=spec.vendor, model=spec.dispatch_model)
+
+    # 8. 구독 클라이언트 구성(<=180KB second-opinion CLI / >180KB AG Cascade RPC, 폴백 0회)
+    dispatch_model_arg = (
+        f"{spec.dispatch_model}@{spec.dispatch_effort}"
+        if spec.dispatch_effort
+        else spec.dispatch_model
+    )
+    receipts_sink: list[dict[str, Any]] = []
+    writer_transmission_sink: list[dict[str, Any]] = []
+    critic_transmission_sink: list[dict[str, Any]] = []
+
+    if use_ag_cascade:
+        writer_client: Any = _RouteEvidenceClient(
+            _AgCascadeClient(
+                dispatch_model=spec.dispatch_model,
+                title=f"NoteFactory Subscription Writer ({output_path.stem})",
+                receipts_sink=receipts_sink,
+                transmission_sink=writer_transmission_sink,
+                rpc_post_fn=ag_rpc_post_fn,
+                brain_dir=ag_brain_dir,
+            ),
+            role="writer",
+        )
+    else:
+        raw_writer_client = build_harness_client(
+            provider=spec.vendor,
+            model=dispatch_model_arg,
+            fallback_scope="none",
+            paid_fallback_route=None,
+        )
+        writer_client = _RouteEvidenceClient(
+            _ReceiptCapturingClient(raw_writer_client, receipts_sink),
+            role="writer",
+        )
+
+    model_reported_sink: list[str] = []
+    writer_reported_sink: list[str] = []
+    critic_reported_sink: list[str] = []
+    generation_route_sink: list[dict[str, Any]] = []
+    critic_route_sink: list[dict[str, Any]] = []
+    critic_state: dict[str, Any] = {"status": "completed", "reason": None}
+
+    base_generate_fn = _wrap_generate_fn_capturing_model_reported(
+        make_generate_fn(writer_client),
+        model_reported_sink,
+        generation_route_sink,
+        role_reported_sink=writer_reported_sink,
+    )
+    codex_m5_m6_state: dict[str, Any] | None = None
+    if spec.key == "codex:gpt-6-luna":
+        codex_m5_m6_state = {}
+        generate_fn = _make_codex_luna_m5_m6_generate_fn(
+            base_generate_fn,
+            source_kind=source_kind,
+            source_text=transcript,
+            content_source_chars=len(content_source_text),
+            m5_m6_state=codex_m5_m6_state,
+            spec=spec,
+        )
+    else:
+        generate_fn = base_generate_fn
+
+    critic_fn: Callable[[str, str], dict] | None = None
+    if critic_policy == "none":
+        critic_state["status"] = "skipped_by_policy"
+    elif critic_policy == "high_quality_flash":
+        critic_slots = load_high_quality_critic_slots(env_file=ENV_FILE)
+        critic_fn = _make_high_quality_critic_fn(
+            critic_slots,
+            quota_store=quota_store or QuotaStore(),
+            prompts_dir=prompts_dir,
+            critic_state=critic_state,
+            critic_route_sink=critic_route_sink,
+            critic_reported_sink=critic_reported_sink,
+            model_reported_sink=model_reported_sink,
+            now_utc=now_utc,
+        )
+    else:
+        # same_vendor: 동일 구독 벤더로 비재작성(report_only) 검수 1회(>180KB AG Cascade 일원화)
+        critic_sys = load_prompt("harness/critic.md", prompts_dir=prompts_dir)
+        critic_model_arg = (
+            f"{spec.critic_model}@{spec.dispatch_effort}"
+            if spec.dispatch_effort and "@" not in spec.critic_model
+            else spec.critic_model
+        )
+
+        def _same_vendor_critic(source_text: str, note: str) -> dict:
+            user_payload = f"{source_text}\n\n---\n\n[노트]\n{note}"
+            critic_brief = compose_subscription_brief_text(critic_sys, user_payload)
+            prior_calls = max(1, len(receipts_sink), len(generation_route_sink))
+            try:
+                critic_limit = check_subscription_context_limit(
+                    spec.vendor,
+                    source_text=user_payload,
+                    assembled_brief_text=critic_brief,
+                    spec=spec,
+                    prior_calls=prior_calls,
+                )
+            except SubscriptionContextLimitExceededError as exc:
+                critic_state["status"] = "skipped_context_limit"
+                critic_state["reason"] = str(exc)
+                critic_state["prior_calls"] = prior_calls
+                return {
+                    "findings": [],
+                    "source": "exhausted_no_fallback",
+                    "usage": None,
+                }
+            if critic_limit["use_ag_cascade"]:
+                wrapped_client: Any = _RouteEvidenceClient(
+                    _AgCascadeClient(
+                        dispatch_model=spec.critic_model,
+                        title=f"NoteFactory Subscription Critic ({output_path.stem})",
+                        receipts_sink=receipts_sink,
+                        transmission_sink=critic_transmission_sink,
+                        rpc_post_fn=ag_rpc_post_fn,
+                        brain_dir=ag_brain_dir,
+                    ),
+                    role="critic",
+                )
+            else:
+                critic_transmission_sink.append(
+                    {
+                        "transport": "second_opinion_cli",
+                        "conversation_id": None,
+                        "sent_bytes": critic_limit["assembled_brief_utf8_bytes"],
+                        "received_bytes": None,
+                        "truncated_detected": False,
+                        "max_tokens_per_user_input_step": None,
+                    }
+                )
+                raw_critic_client = build_harness_client(
+                    provider=spec.vendor,
+                    model=critic_model_arg,
+                    fallback_scope="none",
+                    paid_fallback_route=None,
+                )
+                wrapped_client = _RouteEvidenceClient(
+                    _ReceiptCapturingClient(raw_critic_client, receipts_sink),
+                    role="critic",
+                )
+            raw_fn = make_free_critic_fn(wrapped_client, prompts_dir=prompts_dir, max_attempts=1)
+            wrapped = _wrap_critic_fn_capturing_model_reported(
+                raw_fn,
+                model_reported_sink,
+                critic_route_sink,
+                role_reported_sink=critic_reported_sink,
+            )
+            return wrapped(source_text, note)
+
+        critic_fn = _same_vendor_critic
+
+    timeline_source = extract_transcript(data) if source_kind == "transcript" else None
+    primary_source_text = None
+    enumeration_source_text = None
+    if source_kind == "text_post":
+        parts = _build_text_post_bundle(data)
+        primary_source_text = parts.primary_text
+        enumeration_source_text = parts.enumeration_text
+
+    enable_stage2_filter = critic_policy != "none"
+    sub_repair_budget = (
+        1 if (spec.key == "agy:gemini-4-hydrogen" and critic_policy != "none") else 0
+    )
+
+    repair_generate_fn: Callable[..., dict] | None = None
+    if sub_repair_budget > 0 and spec.vendor == "agy" and not use_ag_cascade:
+        # 1차 쓰기는 <=180KB였더라도 수리 프롬프트(원문+노트+findings)가 >180KB로 커지면
+        # 자동으로 AG Cascade 무절단 경로로 승격한다.
+        def _agy_adaptive_repair_fn(user_message: str, *, system_prompt: str) -> dict:
+            repair_brief = compose_subscription_brief_text(system_prompt, user_message)
+            repair_limit = check_subscription_context_limit(
+                spec.vendor,
+                source_text=transcript,
+                assembled_brief_text=repair_brief,
+                spec=spec,
+            )
+            if repair_limit["use_ag_cascade"]:
+                cascade_client = _RouteEvidenceClient(
+                    _AgCascadeClient(
+                        dispatch_model=spec.dispatch_model,
+                        title=f"NoteFactory Subscription Repair ({output_path.stem})",
+                        receipts_sink=receipts_sink,
+                        transmission_sink=writer_transmission_sink,
+                        rpc_post_fn=ag_rpc_post_fn,
+                        brain_dir=ag_brain_dir,
+                    ),
+                    role="writer",
+                )
+                wrapped_rep = _wrap_generate_fn_capturing_model_reported(
+                    make_generate_fn(cascade_client),
+                    model_reported_sink,
+                    generation_route_sink,
+                    role_reported_sink=writer_reported_sink,
+                )
+                return wrapped_rep(user_message, system_prompt=system_prompt)
+            return generate_fn(user_message, system_prompt=system_prompt)
+
+        repair_generate_fn = _agy_adaptive_repair_fn
+
+    def _can_run_subscription_repair(
+        _gate_findings: list[Any], _critic_findings: list[dict[str, Any]]
+    ) -> bool:
+        return critic_state.get("status") not in {"exhausted_no_fallback", "skipped_context_limit"}
+
+    started_at = time.monotonic()
+    try:
+        result = run_harness(
+            transcript,
+            generate_fn,
+            plan=False,
+            critic_fn=critic_fn,
+            repair_budget=sub_repair_budget,
+            prompts_dir=prompts_dir,
+            synthesis_prompt_override=one_shot_prompt,
+            require_source_block_densities=(
+                source_kind == "text_post" and _has_assembled_text_post_blocks(transcript)
+            ),
+            timeline_source=timeline_source,
+            primary_source_text=primary_source_text,
+            enumeration_source_text=enumeration_source_text,
+            enable_grounded_critic_filter=enable_stage2_filter,
+            enable_long_doc_split_critic=enable_stage2_filter,
+            can_run_repair_fn=_can_run_subscription_repair if sub_repair_budget > 0 else None,
+            repair_generate_fn=repair_generate_fn,
+        )
+    except AgCascadeInputTruncatedError as exc:
+        # 잘린 결과를 정상 .md 노트로 저장하지 않고 실패 감사 기록(.run.json)만 남긴 뒤 실패 종료
+        tr = dict(exc.transmission)
+        write_failed_run_record(
+            output_path,
+            fields={
+                "generation_mode": "subscription",
+                "verified": False,
+                "status": "failed_input_truncated",
+                "provider": spec.vendor,
+                "model": spec.dispatch_model,
+                "source": data.get("source", "unknown"),
+                "platform": data.get("platform", "unknown"),
+                "source_kind": source_kind,
+                "sent_bytes": tr.get("sent_bytes"),
+                "received_bytes": tr.get("received_bytes"),
+                "truncated_detected": True,
+                "max_tokens_per_user_input_step": tr.get("max_tokens_per_user_input_step"),
+                "conversation_id": tr.get("conversation_id"),
+                "subscription_approval": approval.to_dict(),
+            },
+            diagnostics={
+                "input_transmission": tr,
+                "truncation_reason": tr.get("truncation_reason"),
+            },
+            explicit_vault=bool(args.vault),
+        )
+        raise TruncatedNoteError(str(exc)) from exc
+    except TruncationSuspectedError as exc:
+        raise TruncatedNoteError(f"하네스 패스 실행 실패(truncated): {exc}") from exc
+    except HarnessError as exc:
+        raise NotePipeError(f"하네스 실행 실패: {exc}") from exc
+    elapsed_seconds = time.monotonic() - started_at
+
+    result.note = unwrap_standalone_backtick_urls(result.note)
+    if spec.key == "codex:gpt-6-luna":
+        result.note = sanitize_prompt_boilerplate_leaks(result.note)
+    text = result.note
+    char_count = len(text)
+    if char_count == 0:
+        raise NotePipeError(
+            f"구독 모드 산출 노트가 비어 있습니다(vendor={spec.vendor} model={spec.dispatch_model})."
+        )
+
+    final_gen = generation_route_sink[-1] if generation_route_sink else None
+    final_critic = critic_route_sink[-1] if critic_route_sink else None
+    result.meta["actual_provider"] = final_gen["provider"] if final_gen else spec.vendor
+    result.meta["actual_model"] = final_gen["model"] if final_gen else spec.dispatch_model
+    result.meta["writer_model_reported"] = aggregate_model_reported(writer_reported_sink)
+    result.meta["writer_receipts"] = [dict(r) for r in generation_route_sink]
+    result.meta["critic_actual_provider"] = final_critic["provider"] if final_critic else None
+    result.meta["critic_actual_model"] = final_critic["model"] if final_critic else None
+    result.meta["critic_model_reported"] = (
+        aggregate_model_reported(critic_reported_sink) if critic_reported_sink else None
+    )
+    result.meta["critic_receipts"] = [dict(r) for r in critic_route_sink]
+    result.meta["critic_fallback_policy"] = f"subscription:{critic_policy}"
+    model_reported = aggregate_model_reported(model_reported_sink)
+
+    writer_transmission: dict[str, Any] = (
+        dict(writer_transmission_sink[-1])
+        if writer_transmission_sink
+        else {
+            "transport": "second_opinion_cli",
+            "conversation_id": None,
+            "sent_bytes": limit_info["assembled_brief_utf8_bytes"],
+            "received_bytes": None,
+            "truncated_detected": False,
+            "max_tokens_per_user_input_step": None,
+        }
+    )
+    critic_transmission: dict[str, Any] | None = (
+        dict(critic_transmission_sink[-1]) if critic_transmission_sink else None
+    )
+
+    verified_ungrounded = list(result.meta.get("verified_ungrounded_findings") or [])
+    verified_uncertain = list(result.meta.get("verified_uncertain_findings") or [])
+    repair_ran = any(p == "repair" for p in result.passes_run)
+
+    report_only_findings: list[dict[str, Any]] = []
+    repaired_findings: list[dict[str, Any]] | None = None
+    exhausted_reason: str | None = None
+    critic_disposition = "report_only"
+
+    if critic_state.get("status") == "exhausted_no_fallback":
+        critic_status = "exhausted_no_fallback"
+        critic_disposition = "report_only"
+        exhausted_reason = str(critic_state.get("reason") or "all_critic_slots_exhausted")
+        result.verified = False
+        result.meta["verified"] = False
+        print(
+            "[구독 검수 미실행 — 설정된 고품질 검수 한도 소진/실패 (무료 풀 자동 대체 안 함, verified=False)]\n"
+            f"  사유: {exhausted_reason}",
+            file=sys.stderr,
+        )
+    elif critic_state.get("status") == "skipped_context_limit":
+        critic_status = "skipped_context_limit"
+        critic_disposition = "report_only"
+        exhausted_reason = str(critic_state.get("reason") or "critic_context_limit_exceeded")
+        result.verified = False
+        result.meta["verified"] = False
+        print(
+            "[구독 검수 생략 — 작성 후 검수 브리프가 모델 컨텍스트 상한 초과 "
+            "(추가 검수 호출 0회, 작성 노트 보존 · verified=False)]\n"
+            f"  사유: {exhausted_reason}",
+            file=sys.stderr,
+        )
+    elif critic_state.get("status") == "skipped_by_policy":
+        critic_status = "skipped_by_policy"
+        critic_disposition = "skipped_by_policy"
+    elif repair_ran and verified_ungrounded:
+        critic_status = "repaired"
+        critic_disposition = "grounded_repair_1shot"
+        repaired_findings = list(verified_ungrounded)
+        if verified_uncertain:
+            report_only_findings = list(verified_uncertain)
+            print(_format_uncertain_warning_findings(verified_uncertain), file=sys.stderr)
+    elif verified_ungrounded:
+        # repair_budget=0 경로(codex:gpt-6-luna 등)에서 verified_ungrounded가 남은 경우
+        critic_status = "report_only"
+        critic_disposition = "report_only"
+        report_only_findings = list(verified_ungrounded)
+        result.verified = False
+        result.meta["verified"] = False
+        print(_format_report_only_findings(report_only_findings), file=sys.stderr)
+    elif verified_uncertain:
+        critic_status = "completed_with_uncertain_warning"
+        critic_disposition = "grounded_filter_uncertain_warning"
+        report_only_findings = list(verified_uncertain)
+        print(_format_uncertain_warning_findings(verified_uncertain), file=sys.stderr)
+    else:
+        critic_status = "completed"
+        critic_disposition = "grounded_filter_clean" if enable_stage2_filter else "report_only"
+
+    # 9. 실행 후 실사용량 재조회 및 예상 vs 실사용 나란히 비교 출력
+    try:
+        usage_after = fetch_subscription_vendor_usage(
+            spec.vendor,
+            snapshot_fn=snapshot_fn,
+            agy_cli_fn=agy_cli_fn,
+        )
+    except SubscriptionUsageUnavailableError:
+        usage_after = None
+
+    comparison = build_usage_comparison(
+        estimate=estimate,
+        usage_before=usage_before,
+        usage_after=usage_after,
+        elapsed_seconds=elapsed_seconds,
+        receipts=receipts_sink,
+        vendor=spec.vendor,
+    )
+    print(format_usage_comparison(comparison), file=sys.stderr)
+
+    transcript_label = collection_status.header_values["transcript_label"]
+    collection_status_surfaced = (
+        "source+header" if transcript != content_source_text else "header-only"
+    )
+    run_fields, run_diagnostics = build_run_metadata(
+        result,
+        provider=str(result.meta["actual_provider"]),
+        model=str(result.meta["actual_model"]),
+        model_reported=model_reported,
+        requested_provider=spec.vendor,
+        requested_model=spec.dispatch_model,
+        source=data.get("source", "unknown"),
+        platform=data.get("platform", "unknown"),
+        transcript_label=transcript_label,
+        elapsed_seconds=elapsed_seconds,
+        char_count=char_count,
+        profile="subscription_1shot",
+        source_kind=source_kind,
+        generator_route=f"subscription:{spec.key}",
+        source_char_count=len(content_source_text),
+        arbiter_source="none",
+        paid_fallback_policy="explicit_subscription_mode",
+        paid_fallback_used=False,
+        collection_status_headers=collection_status.header_values,
+        collection_status_surfaced=collection_status_surfaced,
+        collection_status_line_ids=collection_status.line_ids,
+        generation_mode="subscription",
+        critic_status=critic_status,
+        critic_disposition=critic_disposition,
+        report_only_findings=report_only_findings,
+        repaired_findings=repaired_findings,
+        critic_exhausted_reason=exhausted_reason,
+        subscription_approval=approval.to_dict(),
+        usage_comparison=comparison,
+        input_transmission=writer_transmission,
+        critic_input_transmission=critic_transmission,
+        codex_luna_m5_m6=codex_m5_m6_state,
+    )
+
+    if args.vault and output_path.exists():
+        raise NotePipeError(
+            f"--vault 대상 파일이 하네스 실행 중 생성됐습니다(덮어쓰기 절대 금지): "
+            f"{output_path}. --name으로 다른 파일명을 지정하세요."
+        )
+
+    inflation_finding = (
+        check_inflation_ratio(content_source_text, text)
+        if source_kind == "text_post"
+        else None
+    )
+    if inflation_finding is not None:
+        run_fields["verified"] = False
+        run_diagnostics["blocking_failure"] = {
+            "kind": inflation_finding.kind,
+            "detail": inflation_finding.detail,
+        }
+
+    write_note_file(output_path, body=text)
+    write_run_record(
+        output_path,
+        fields=run_fields,
+        diagnostics=run_diagnostics,
+        explicit_vault=bool(args.vault),
+    )
+
+    if inflation_finding is not None:
+        raise InflationDetectedError(
+            f"팽창률 게이트 실패({inflation_finding.kind}): {inflation_finding.detail}. "
+            f"노트: {output_path}"
+        )
+    return output_path
+
+
 def run(args: argparse.Namespace) -> Path:
     """CLI 인자를 받아 파이프 전체(출력 경로 확정 → 하네스 실행 → 병합 헤더
     조립 → 기록)를 실행하고 생성된 노트 경로를 반환한다.
@@ -3807,30 +6132,57 @@ def run(args: argparse.Namespace) -> Path:
     낭비가 생긴다.
 
     Raises:
+        SubscriptionModeLockedError: `--mode subscription`이 이 버전에서 잠겨 있다.
         NoSynthesisSourceNotice: 빈 `no_speech` 수집물(round-29-H2). 헬스체크를
             포함한 어떤 모델 호출보다 먼저 판정한다.
     """
+    # 잠금은 입력 분기(재수집 5·소스 없음 3)보다 먼저 본다 — 입력과 무관하게 같은 안내로 끝낸다.
+    generation_mode = str(getattr(args, "mode", "standard") or "standard")
+    if generation_mode == "subscription":
+        require_subscription_mode_unlocked()
+
     data = load_sipher_json(args.input)
+    # rule-fix 추가 요구: challenge/failed 수집 상태는 노트를 만들지 않고 재수집 목록으로 분리한다.
+    recollect_reasons = get_recollect_reasons(data)
+    if recollect_reasons:
+        recollect_path = resolve_recollect_list_path(args)
+        entry = append_recollect_entry(
+            recollect_path,
+            data=data,
+            reasons=recollect_reasons,
+            input_path=args.input,
+        )
+        raise RecollectRequiredNotice(
+            f"재수집 목록에 분리함 — 수집 상태가 불완전({', '.join(recollect_reasons)})해 "
+            f"노트를 생성하지 않았습니다: {recollect_path}",
+            reasons=recollect_reasons,
+            source_url=entry["url"],
+            recollect_path=recollect_path,
+        )
     # round-29-H2 — 빈 no_speech 수집물의 판정과 안내는 여기 한 곳에 있다.
     # 전사는 됐지만 말소리가 없고 본문도 없다. 노트를 쓰지 않고, 헬스체크·
     # 하네스·작가·critic 모델을 부르지 않는다. transcript가 없거나 null인 경우와
     # 다른 라벨은 아래 build_note_source의 기존 NotePipeError 그대로다.
-    raw_meta = data.get("meta")
-    raw_transcript = data.get("transcript")
-    raw_body_text = data.get("body_text")
-    if (
-        isinstance(raw_meta, dict)
-        and raw_meta.get("transcript_label") == "no_speech"
-        and isinstance(raw_transcript, str)
-        and not raw_transcript.strip()
-        and isinstance(raw_body_text, str)
-        and not raw_body_text.strip()
-    ):
+    if is_empty_no_speech_payload(data):
         raise NoSynthesisSourceNotice(
             "합성할 소스 없음 — 전사는 성공했지만 말소리가 없고"
             "(transcript_label=no_speech) 본문(body_text)도 비어 있어 노트를 만들지 "
             "않았습니다. 같은 입력으로 다시 실행해도 결과가 같습니다."
         )
+
+    # round-42 3모드 분기: standard(기본값)는 아래 기존 로직 100% 무변경 실행.
+    fallback_from_mode: str | None = None
+    fallback_approved: bool | None = None
+    if generation_mode == "subscription":
+        return _run_subscription_mode(args, data)
+    if generation_mode == "high_quality":
+        hq_output = _run_high_quality_mode(args, data)
+        if hq_output is not None:
+            return hq_output
+        # 고품질 20회 소진 + 사용자 승인 시에만 일반품질 경로로 전환
+        fallback_from_mode = "high_quality"
+        fallback_approved = True
+
     _warn_if_models_dead()
     # round-09 계약 §3 — 입력 어댑터: transcript 있으면 그대로(byte-identical),
     # 없고 body_text 있으면 text_post 합성 소스 구성. 둘 다 없으면 여기서
@@ -3844,9 +6196,6 @@ def run(args: argparse.Namespace) -> Path:
         from tools.note_quality import load_quality_fixture, validate_fixture_source
 
         quality_fixture = load_quality_fixture(args.quality_fixture)
-        quality_fixture = fixture_with_source_url_contract(
-            quality_fixture, data.get("source")
-        )
         source_omissions = validate_fixture_source(content_source_text, quality_fixture)
         if source_omissions:
             raise NotePipeError(
@@ -3854,6 +6203,7 @@ def run(args: argparse.Namespace) -> Path:
                 + ", ".join(source_omissions)
             )
     long_material_preparation = None
+    writer_data = data
     long_material_items = source_items_from_sipher(data)
     if is_long_material_candidate(
         source_kind=source_kind,
@@ -3936,6 +6286,14 @@ def run(args: argparse.Namespace) -> Path:
         # 합성 소스는 설명란·영상 정보를 함께 싣는다. 시각·구조 검사는 경계
         # 문자열로 잘라 내지 않고 원래 전사를 따로 받는다(round-33-H1 F1 격리).
         harness_kwargs["timeline_source"] = extract_transcript(data)
+    else:
+        writer_parts = _build_text_post_bundle(writer_data)
+        harness_kwargs["primary_source_text"] = writer_parts.primary_text
+        harness_kwargs["enumeration_source_text"] = writer_parts.enumeration_text
+        if long_material_preparation is not None:
+            orig_parts = _build_text_post_bundle(data)
+            harness_kwargs["long_material_fallback_primary_source_text"] = orig_parts.primary_text
+            harness_kwargs["long_material_fallback_enumeration_source_text"] = orig_parts.enumeration_text
     harness_call: dict[str, object] = {
         "provider": route.provider,
         "model": route.model,
@@ -4040,7 +6398,7 @@ def run(args: argparse.Namespace) -> Path:
             f"profile={args.profile}). 노트를 생성하지 않습니다."
         )
 
-    header = build_merged_header(
+    run_fields, run_diagnostics = build_run_metadata(
         result,
         provider=str(result.meta.get("actual_provider") or route.provider),
         model=str(result.meta.get("actual_model") or route.model),
@@ -4069,6 +6427,10 @@ def run(args: argparse.Namespace) -> Path:
         ),
         collection_status_headers=collection_status.header_values,
         collection_status_surfaced=collection_status_surfaced,
+        collection_status_line_ids=collection_status.line_ids,
+        generation_mode="standard",
+        fallback_from_mode=fallback_from_mode,
+        fallback_approved=fallback_approved,
     )
 
     # TOCTOU 재검증(round-05 G5 iter2 FIX-B5): resolve_output_path의 존재
@@ -4078,14 +6440,40 @@ def run(args: argparse.Namespace) -> Path:
     # 목적의 이중 방어다: 조기 체크는 "이미 존재하면 비용 낭비하지 말고
     # 빨리 실패"이고, 이 재검증은 "실행 도중 생겼다면 방금 쓴 값으로
     # 덮어쓰지 말고 다시 실패"다. 노트는 이미 메모리상 완성돼 있으니 여기서
-    # 막지 않으면 write_merged_note_file이 조용히 덮어쓴다.
+    # 막지 않으면 write_note_file이 조용히 덮어쓴다.
     if args.vault and output_path.exists():
         raise NotePipeError(
             f"--vault 대상 파일이 하네스 실행 중 생성됐습니다(덮어쓰기 절대 금지): "
             f"{output_path}. --name으로 다른 파일명을 지정하세요."
         )
 
-    write_merged_note_file(output_path, header=header, body=text)
+    inflation_finding = (
+        check_inflation_ratio(content_source_text, text)
+        if source_kind == "text_post"
+        else None
+    )
+    blocking = [] if result.verified else blocking_findings(list(result.findings))
+    if inflation_finding is not None:
+        run_fields["verified"] = False
+        run_diagnostics["blocking_failure"] = {
+            "kind": inflation_finding.kind,
+            "detail": inflation_finding.detail,
+        }
+    elif blocking:
+        run_fields["verified"] = False
+        run_diagnostics["blocking_failure"] = {
+            "kind": blocking[0].kind,
+            "detail": blocking[0].detail,
+            "count": len(blocking),
+        }
+
+    write_note_file(output_path, body=text)
+    write_run_record(
+        output_path,
+        fields=run_fields,
+        diagnostics=run_diagnostics,
+        explicit_vault=bool(args.vault),
+    )
 
     # usage 집계 로그 요약(계약 §3) — free/premium 총계 + estimated 플래그 존재 여부.
     tokens = result.tokens
@@ -4098,33 +6486,22 @@ def run(args: argparse.Namespace) -> Path:
         any_estimated,
     )
 
-    # round-10 계약 §3 — text_post 전용 팽창률 게이트(0토큰, 결정적). transcript
-    # 경로는 이 함수를 호출조차 하지 않는다(no-op이 아니라 호출 자체가 없음 —
-    # transcript 무회귀가 코드 경로 수준에서 보장됨). 노트는 이미 기록된 뒤
-    # raise한다(UnverifiedNoteError와 동형 처리).
-    if source_kind == "text_post":
-        inflation_finding = check_inflation_ratio(content_source_text, text)
-        if inflation_finding is not None:
-            logger.warning(
-                "note written but INFLATION DETECTED (kind=%s): %s — %s",
-                inflation_finding.kind,
-                output_path,
-                inflation_finding.detail,
-            )
-            raise InflationDetectedError(
-                f"팽창률 게이트 실패({inflation_finding.kind}): {inflation_finding.detail}. "
-                f"노트: {output_path}"
-            )
+    # round-10 계약 §3 — text_post 전용 팽창률 게이트(0토큰, 결정적).
+    # 최종 blocking 판정 결과(verified=False 및 blocking_failure)를 실행 기록에
+    # 반영한 뒤 예외를 올린다.
+    if inflation_finding is not None:
+        logger.warning(
+            "note written but INFLATION DETECTED (kind=%s): %s — %s",
+            inflation_finding.kind,
+            output_path,
+            inflation_finding.detail,
+        )
+        raise InflationDetectedError(
+            f"팽창률 게이트 실패({inflation_finding.kind}): {inflation_finding.detail}. "
+            f"노트: {output_path}"
+        )
 
     if not result.verified:
-        # round-35 §D — 남은 지적을 층으로 가른다. 차단 층이 있을 때만 실패로 올린다.
-        #
-        # 그 전에는 verified=False면 무조건 exit 1이었다(round-05 계약 §3). 그러면
-        # "형식이 좀 어긋난 노트"와 "만들지 못한 노트"가 같은 값이 된다. 무료 벤더로
-        # 노트를 뽑는 게 이 프로젝트의 목적인데, 완벽하지 않다고 산출을 버리면 목적이
-        # 사라진다. completeness·structure·ts_removed는 고쳐보되 못 고쳤다고 버리지
-        # 않는다 — 노트에 `verified: False`가 찍혀 나가므로 상태는 그대로 보인다.
-        blocking = blocking_findings(list(result.findings))
         if blocking:
             logger.warning(
                 "note written but BLOCKED (%s): %s",
@@ -4188,12 +6565,24 @@ def main() -> None:
 
     try:
         output_path = run(args)
+    except SubscriptionEstimateOnlyNotice:
+        raise SystemExit(0)
     except NoSynthesisSourceNotice as notice:
         # round-29-H2: 실패가 아닌 사실 안내 — 실패(1)·인자 오류(2)와 구별되는 3.
         print(notice, file=sys.stderr)
         raise SystemExit(3) from notice
+    except RecollectRequiredNotice as notice:
+        # rule-fix 추가 요구: challenge/failed 재수집 분리 — 종료 코드 5.
+        print(notice, file=sys.stderr)
+        raise SystemExit(EXIT_CODE_RECOLLECT_REQUIRED) from notice
+    except HighQualityQuotaDeclinedError as exc:
+        logger.warning("%s", exc)
+        raise SystemExit(EXIT_CODE_HIGH_QUALITY_QUOTA_EXHAUSTED) from exc
     except (
         NotePipeError,
+        HighQualityConfigError,
+        SubscriptionModeError,
+        ProviderCallError,
         FileNotFoundError,
         OSError,
         AllProvidersFailedError,

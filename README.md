@@ -2,7 +2,7 @@
 
 # NoteFactory
 
-> **Current public release: v0.1.5**
+> **Current public release: v0.1.6**
 
 Turn Sipher's normalized JSON into a usable Korean knowledge note.
 
@@ -16,21 +16,36 @@ Sipher collects and labels what it could actually recover. NoteFactory turns tha
 material into a structured note, preserves material that must remain copyable, and
 records whether its deterministic source-preservation gates passed.
 
-It is designed for public content and free-tier model routes by default.
+It is designed for public content and free-tier model routes by default. An
+optional high-quality mode, described under [Generation modes](#generation-modes), uses API
+routes you set up yourself.
 
 ## What it does
 
 - Reads Sipher's normalized 8-key JSON from a file or standard input.
-- Generates a Korean knowledge note through a writer → gate → critic → conditional
-  repair pipeline.
-- Writes long video transcripts (over 12,000 characters) chunk by chunk and regroups
-  the result by topic. On the transcript path, critic findings are kept as diagnostics
+- By default, generates a Korean knowledge note through a writer → gate → critic →
+  conditional repair pipeline, accepting `body_text`, `author_thread`, and captionless multi-slide
+  authored `ocr_text` card-news inputs while separating quoted posts (`quoted[]`) and
+  excluding third-party comment OCR.
+- In the default mode, writes long video transcripts (over 12,000 characters) chunk by
+  chunk and regroups the result by topic. On that transcript path, critic findings are kept as diagnostics
   instead of triggering a same-model repair.
 - Preserves source URLs with nearby explanations, numbered source sequences, and
-  long prompts/templates/code that should remain copyable.
-- Stores provenance in the note header: source, requested/observed model route,
-  passes run, token report, and `verified` state.
+  long prompts/templates/code that should remain copyable (closed code fences or blocks
+  after an explicit `prompt:` label), verifying full literal-block equivalence across both
+  cached rendering and fallback paths.
+- Asks the writer to correct only transcription errors that the context settles and to
+  leave transcribed numbers alone, and lists the reported corrections in the run record.
+- Sets aside input that Sipher marked `challenge` or `failed` in a recollection list
+  instead of writing a note from it.
+- Stores provenance in an external run record (`<note>.run.json` next to `--out` notes,
+  or `%LOCALAPPDATA%/NoteFactory/runs/` on Windows / `~/.local/state/notefactory/runs/`
+  on POSIX when targeting an Obsidian vault) while keeping the Markdown note free of
+  metadata comments: source, requested/observed writer and critic model routes,
+  passes run, token report, block densities, diagnostics, and `verified` state.
 - Uses a free writer priority chain by default and records fallback honestly.
+- Offers two generation modes, `standard` (default) and `high_quality`. A third,
+  `subscription`, is blocked in this version.
 - Never writes to an Obsidian/SecondBrain vault unless `--vault` is explicitly used.
 
 ## What it does not do
@@ -46,6 +61,8 @@ It is designed for public content and free-tier model routes by default.
 - `--allow-paid-fallback` is a developer-only local CLI-subscription integration,
   not a portable API-key fallback. It requires the matching local provider tooling
   in addition to Node.js, which is also required for the public default API routes.
+- It does not run subscription mode in this version. `--mode subscription` stops with a
+  notice and exit code 1 before any model call.
 - It does not bypass provider quotas or automate multiple-account rotation.
 
 ## Quick start
@@ -154,13 +171,90 @@ and `skipped_ambient_audio`, and `ocr_label=not_requested`.
 .venv/bin/python note_pipe.py source.json --out notes_out
 ```
 
-`note_pipe.py` prints the saved path. The note header records `verified: True` only
-when the final production gates pass. A note may be saved with `verified: False` so
-you can inspect the output and the remaining findings instead of losing evidence.
+`note_pipe.py` prints the saved path. The note file contains only Markdown note content;
+its companion `<note>.run.json` run record stores `"verified": true` only when the final
+production gates pass (vault targets store their run records outside the vault under
+`%LOCALAPPDATA%/NoteFactory/runs/`). When all repair attempts finish with only non-blocking
+retry-tier findings remaining, the note is saved with `"verified": false` in its run
+record and `note_pipe.py` exits with code 0 so you can inspect the output and remaining
+findings instead of losing evidence. Blocking failures (schema errors, provider failures,
+suspected truncation, size-inflation stops, or blocking gate findings) exit with code 1 and
+record `"verified": false` alongside `blocking_failure` when a note file was written.
 
-If a Sipher result has `transcript_label=no_speech` and both `transcript` and `body_text` are empty or whitespace-only strings, `note_pipe.py` exits with code 3
+If a Sipher result has `transcript_label=no_speech` and `transcript` along with all usable authored `text_post` inputs (`body_text`, `author_thread`, and authored `ocr_text`) are empty or whitespace-only, `note_pipe.py` exits with code 3
 (no source to synthesize), without a note or any model call. This is not a failure; rerunning the same input gives the same result.
 Other processing failures still exit with code 1. `note_batch` counts these no-source items separately as `no_synthesis_source`.
+
+If Sipher reported `challenge` or `failed` in `meta.verdict` or `meta.content_label`, the
+collected text is not reliable enough to write from. `note_pipe.py` adds the item to
+`recollect.jsonl` in the `--out` directory (`--recollect-list` changes the path), makes no
+model call, and exits with code 5. Collect the source again before retrying.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Note saved (check `verified` in the run record) |
+| 1 | Processing failure, an invalid or missing high-quality route, or `--mode subscription` (blocked in this version) |
+| 2 | Invalid command-line arguments |
+| 3 | No source to synthesize |
+| 4 | High-quality daily limit reached and switching to `standard` was not approved |
+| 5 | Input must be collected again |
+
+`note_batch.py` has its own exit codes: 0 when no item failed or stayed unverified, 1 when
+some notes are unverified, 2 when any item failed or the batch settings are invalid. `recollect_required` and
+`deferred_quota` items do not change the exit code, so check `summary.json`. A batch
+started with `--mode subscription` also exits with 1, even with `--dry-run`, but before it
+reads the queue and without writing `summary.json`.
+
+## Generation modes
+
+| Mode | Models | Cost | How it writes |
+|---|---|---|---|
+| `standard` (default) | Free chain in `WRITER_CANDIDATES` / `CRITIC_CANDIDATES` | Free routes only, unless you add others | Chunks long transcripts and falls back through the chain |
+| `high_quality` | One writer and an ordered critic list you configure | Depends on the routes you configure | Whole note in one pass, at most one repair |
+| `subscription` | None | None | Blocked in this version |
+
+`high_quality` uses only its own routes. It ignores `--provider`, `--model`, `--profile`,
+the critic options, and the batch `--providers` list, and it does not fall back to other
+writer models.
+
+### High quality
+
+Set the routes in `.env.local`. No route is configured by default, and the mode stops with
+an error until both values are present.
+
+```dotenv
+HIGH_QUALITY_WRITER_ROUTE=provider:model
+HIGH_QUALITY_CRITIC_ROUTES=provider:model|cap=20,provider:model|cap=429
+```
+
+```bash
+python note_pipe.py source.json --out notes_out --mode high_quality
+```
+
+- **API routes only:** use an API provider such as `gemini`, `openrouter`, or `nvidia_nim`.
+  A subscription vendor (`agy`, `codex`, `claude`, `grok`) in either value is refused before
+  any model call and without using the daily limit: `note_pipe.py` prints an error and exits
+  with code 1. In a batch each item fails that way, so `note_batch.py` exits with code 2.
+- **Writer limit:** 20 requests per day, reset at midnight Pacific time. The count is kept
+  on your computer and goes up before each call, so failed calls and repairs also use it.
+- **At the limit:** NoteFactory asks whether to continue in `standard` mode.
+  `--approve-standard-fallback` answers yes in advance. With `--non-interactive`, or when no
+  terminal is attached, it exits with code 4 instead. `note_batch.py` never switches: it
+  marks the remaining items `deferred_quota` and stops.
+- **Critic list:** tried from left to right. `cap=20` stops using a route after 20 requests
+  that day; `cap=429` uses it until the provider reports a rate limit. Without a `cap`, the
+  first three routes default to 20 and later ones to 429. You can also list the caps in
+  `HIGH_QUALITY_CRITIC_DAILY_CAPS` (for example `20,20,429`).
+- **No critic left:** the free pool does not step in. The note is saved with
+  `"verified": false`.
+
+### Subscription
+
+Subscription mode is blocked in this version because its note quality has not met the
+maintainer's bar yet. `--mode subscription` prints a notice and exits with code 1 in both
+`note_pipe.py` and `note_batch.py`. It makes no model call, does not check your quota, and
+writes no note. The `--subscription-*` options are still accepted but have no effect, and no
+option or environment variable turns the mode on.
 
 ## Common commands
 
@@ -173,6 +267,11 @@ python note_pipe.py source.json --out notes_out --provider gemini --model gemini
 
 # Lightweight pipeline: synthesis + deterministic gates + conditional repair.
 python note_pipe.py source.json --out notes_out --profile light
+
+# Preview staging target filenames, source_kind routing, and queue duplicates without fetching,
+# calling models, or writing to the vault (writes dry_run_manifest.jsonl and dry_run_summary.json under --out).
+# Use --vault --batch-out-log-dir <dir> to preview vault naming rules and vault name collisions.
+python note_batch.py --queue queue.jsonl --dry-run --out dry_run_out
 
 ```
 
@@ -192,6 +291,8 @@ or a configured fixture requires them:
 - Numbered source sequences keep their number and order.
 - Long prompts, templates, and code can be preserved as copyable material while the
   surrounding explanation is rewritten as a note.
+- Buttons, menus, and tabs copied from a screenshot are not source material. A section that
+  only repeats them is reported and sent to repair.
 
 The project separates this deterministic preservation layer from semantic evaluation.
 A natural paraphrase should not fail merely because it uses different words, while an
