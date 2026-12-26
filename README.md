@@ -2,7 +2,7 @@
 
 # NoteFactory
 
-> **Current public release: v0.1.7** (see [CHANGELOG.md](CHANGELOG.md))
+> **Current public release: v0.1.8** (see [CHANGELOG.md](CHANGELOG.md))
 
 Turn Sipher's normalized JSON into a usable Korean knowledge note.
 
@@ -149,6 +149,7 @@ python note_pipe.py source.json --out notes_out --mode high_quality
 ```
 
 - **Daily limit:** 20 writer requests per Pacific-time day, counted locally before each call (failed calls and repairs count too). At the limit, NoteFactory asks before switching to `standard` (`--approve-standard-fallback` approves in advance; `--non-interactive` exits with code 4). `note_batch.py` marks remaining items `deferred_quota` and stops.
+- **Windows app limit note:** If the quota file is first created inside a Windows desktop app, counts may be tracked separately from a regular terminal. To share one counter, set the OS environment variable `NOTEFACTORY_QUOTA_STATE_PATH` outside `%LOCALAPPDATA%`.
 - **Critic caps:** tried left to right. `cap=20` stops after 20 requests that day; `cap=429` stops when rate-limited. Omit `cap=` to default the first three slots to 20 and later slots to 429, or set `HIGH_QUALITY_CRITIC_DAILY_CAPS`.
 - **No critic left:** the free pool does not step in; the note is saved with `"verified": false`.
 

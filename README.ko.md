@@ -2,7 +2,7 @@
 
 # NoteFactory
 
-> **현재 공개 버전: v0.1.7** ([CHANGELOG.md](CHANGELOG.md) 참고)
+> **현재 공개 버전: v0.1.8** ([CHANGELOG.md](CHANGELOG.md) 참고)
 
 Sipher가 정규화한 JSON을 한국어 지식노트 Markdown으로 바꾸는 로컬 파이프라인입니다.
 
@@ -149,6 +149,7 @@ python note_pipe.py source.json --out notes_out --mode high_quality
 ```
 
 - **하루 한도:** 태평양 시간 자정 기준 writer 하루 20회이며 호출 직전에 차감합니다(실패·수리 포함). 한도에 닿으면 일반품질 전환 여부를 묻고(`--approve-standard-fallback`으로 사전 승인, `--non-interactive`는 종료 코드 4), `note_batch.py`는 남은 항목을 `deferred_quota`로 기록하고 멈춥니다.
+- **Windows 앱 한도 분리 주의:** Windows 데스크톱 앱 안에서 한도 파일을 처음 만들면 일반 터미널과 횟수가 따로 세어질 수 있습니다. 하나로 세려면 OS 환경변수 `NOTEFACTORY_QUOTA_STATE_PATH`를 `%LOCALAPPDATA%` 밖으로 지정하세요.
 - **검수 한도:** 왼쪽부터 시도합니다. `cap=20`은 당일 20회까지, `cap=429`는 한도 초과 응답까지 사용합니다. 생략하면 앞 3개는 20회, 이후는 429로 봅니다(`HIGH_QUALITY_CRITIC_DAILY_CAPS`로 일괄 지정 가능).
 - **쓸 critic이 없으면:** 무료 목록이 대신하지 않고 `"verified": false`로 노트를 저장합니다.
 

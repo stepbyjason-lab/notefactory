@@ -2,6 +2,18 @@
 
 All notable public-release changes are documented here.
 
+## [0.1.8] - 2026-12-26
+
+### Fixed
+
+- Fixed saving daily quota and run-record files across Windows drive or app-virtualization boundaries (for example, inside the Windows Claude desktop app where a cross-drive move error such as `WinError 17` can occur). When a normal atomic replace cannot cross boundaries, NoteFactory now falls back through a verified backup and restore path so write or verification errors do not corrupt existing records and failed saves still stop before calling a model.
+- Stopped resetting the daily high-quality counter to zero when the quota file is unreadable, corrupted, missing required fields, or contains a future, invalid, or non-ASCII date. Such files now fail closed with an error instead of silently granting extra calls.
+- Fixed the restore-failure error message so it reports a backup path only when the backup file still exists.
+
+### Documentation
+
+- Added guidance for Windows desktop apps: if the quota file is first created inside the app, counts may be tracked separately from a regular terminal. Set the OS environment variable `NOTEFACTORY_QUOTA_STATE_PATH` outside `%LOCALAPPDATA%` to share one counter.
+
 ## [0.1.7] - 2026-12-26
 
 For technical rules, thresholds, run-record fields, and error codes, see [docs/high-quality-agy.md](docs/high-quality-agy.md).

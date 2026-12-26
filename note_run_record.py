@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Any
 
 RUN_RECORD_SCHEMA = "notefactory-run-record/v1"
@@ -112,9 +114,163 @@ def compute_file_sha256(path: Path) -> str:
     return compute_bytes_sha256(Path(path).read_bytes())
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+_OS_REPLACE_RETRY_DELAYS = (0.02, 0.04, 0.08, 0.16)
+_RETRYABLE_WINERRORS = (None, 5, 32)
+_WINERROR_NOT_SAME_DEVICE = 17
+
+
+def _is_exdev_error(exc: OSError) -> bool:
+    """교차 디바이스 이동 오류(`errno.EXDEV` 또는 Windows `WinError 17`) 여부를 판정한다."""
+    return (
+        getattr(exc, "errno", None) == errno.EXDEV
+        or (os.name == "nt" and getattr(exc, "winerror", None) == _WINERROR_NOT_SAME_DEVICE)
+    )
+
+
+def _write_handle_verified(handle: Any, data: bytes, *, truncate: bool) -> None:
+    """버퍼를 쓰고 선택적으로 꼬리를 절단한 뒤 `flush`·`fsync`까지 완료한다."""
+    handle.write(data)
+    if truncate:
+        handle.truncate(len(data))
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """Windows 일시 잠금(`PermissionError`, winerror in (None, 5, 32))만 백오프 재시도한다."""
+    for attempt in range(len(_OS_REPLACE_RETRY_DELAYS) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if (
+                os.name != "nt"
+                or getattr(exc, "winerror", None) not in _RETRYABLE_WINERRORS
+                or attempt >= len(_OS_REPLACE_RETRY_DELAYS)
+            ):
+                raise
+            time.sleep(_OS_REPLACE_RETRY_DELAYS[attempt])
+
+
+def _unlink_best_effort(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _atomic_create_new_verified(path: Path, data: bytes) -> None:
+    """기존 파일이 없을 때 `O_CREAT|O_EXCL`로 원자 생성·`fsync`·내용 검증한다."""
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            _write_handle_verified(handle, data, truncate=False)
+        if path.read_bytes() != data:
+            raise OSError(f"원자 저장 검증 실패(내용 불일치): {path}")
+    except BaseException:
+        # os.open이 새 파일 생성에 성공한 뒤 실패한 경우에만 부분 파일을 정리한다.
+        _unlink_best_effort(path)
+        raise
+
+
+def _restore_from_backup(path: Path, backup_path: Path, original_bytes: bytes) -> None:
+    """백업 파일에서 대상 원본 바이트를 복원·검증하고 성공 시 백업 파일을 삭제한다."""
+    try:
+        _replace_with_retry(backup_path, path)
+    except OSError:
+        try:
+            with path.open("r+b") as handle:
+                handle.seek(0)
+                _write_handle_verified(handle, original_bytes, truncate=True)
+        except FileNotFoundError:
+            with path.open("wb") as handle:
+                _write_handle_verified(handle, original_bytes, truncate=False)
+    if path.read_bytes() != original_bytes:
+        raise OSError(f"백업 복원 검증 실패(내용 불일치): {path}")
+    _unlink_best_effort(backup_path)
+
+
+def _exdev_fallback_write_bytes(path: Path, tmp_path: Path, data: bytes) -> None:
+    """`os.replace()`가 `EXDEV`/`WinError 17`로 실패할 때 무손상 폴백 저장을 수행한다.
+
+    한계: 직접 덮어쓰기(`r+b`~`truncate`~`fsync`) 구간에서 강제 종료(`SIGKILL`/정전)되면
+    대상이 반쪽 파일로 남을 수 있으나, 직전에 `fsync`·검증된 `.bak` 파일이 보존된다.
+    """
+    if not path.exists():
+        try:
+            _atomic_create_new_verified(path, data)
+            return
+        except FileExistsError:
+            # 검사 직후 다른 프로세스·가상화 레이어에 생성됨 → 기존 파일 백업 폴백으로 전환한다.
+            pass
+
+    original_bytes = path.read_bytes()
+    b_fd, backup_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".bak",
+        dir=str(path.parent),
+    )
+    backup_path = Path(backup_name)
+    try:
+        with os.fdopen(b_fd, "wb") as handle:
+            _write_handle_verified(handle, original_bytes, truncate=False)
+        if backup_path.read_bytes() != original_bytes:
+            raise OSError(f"백업 파일 검증 실패(내용 불일치): {backup_path}")
+    except BaseException:
+        _unlink_best_effort(backup_path)
+        raise
+
+    try:
+        if original_bytes:
+            # MSIX/AppContainer 가상화 레이어에서 동일 바이트 1바이트 터치로 CoW 승격을 유도한다.
+            with path.open("r+b") as handle:
+                handle.seek(0)
+                handle.write(original_bytes[:1])
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                _replace_with_retry(tmp_path, path)
+                _unlink_best_effort(backup_path)
+                return
+            except OSError as retry_exc:
+                if not _is_exdev_error(retry_exc):
+                    raise
+
+        # 단순 open("wb") 선절단 대신 r+b 덮어쓰기 + truncate + fsync + 내용 검증을 수행한다.
+        with path.open("r+b") as handle:
+            handle.seek(0)
+            _write_handle_verified(handle, data, truncate=True)
+        if path.read_bytes() != data:
+            raise OSError(f"원자 저장 검증 실패(내용 불일치): {path}")
+    except BaseException as write_exc:
+        needs_restore = True
+        try:
+            if path.read_bytes() == original_bytes:
+                needs_restore = False
+        except OSError:
+            needs_restore = True
+        if not needs_restore:
+            _unlink_best_effort(backup_path)
+            raise
+        try:
+            _restore_from_backup(path, backup_path, original_bytes)
+        except BaseException as restore_exc:
+            backup_note = (
+                f"수동 복구 백업 보존: {backup_path}"
+                if backup_path.exists()
+                else "백업 파일이 이미 이동·삭제되어 남아 있지 않음"
+            )
+            raise OSError(
+                f"원자 저장 실패 후 백업 복원도 실패했습니다({backup_note}): "
+                f"write_error={write_exc!r}, restore_error={restore_exc!r}"
+            ) from restore_exc
+        raise
+    _unlink_best_effort(backup_path)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """임시 파일·`fsync`·`os.replace()`로 원자 저장하고 Windows 잠금 재시도·EXDEV 폴백을 제공한다."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",
@@ -123,14 +279,20 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(serialized)
-        os.replace(tmp_path, path)
-    except BaseException:
+            _write_handle_verified(handle, data, truncate=False)
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            _replace_with_retry(tmp_path, path)
+        except OSError as exc:
+            if not _is_exdev_error(exc):
+                raise
+            _exdev_fallback_write_bytes(path, tmp_path, data)
+    finally:
+        _unlink_best_effort(tmp_path)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    serialized = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, serialized)
 
 
 def write_run_record(

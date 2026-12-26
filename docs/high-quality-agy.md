@@ -2,7 +2,7 @@
 
 # 고품질 모드 Antigravity(`agy`) 구독 경로 기술 명세
 
-> **현재 공개 버전: v0.1.7**
+> **현재 공개 버전: v0.1.8**
 >
 > 사용자 설명서([README.ko.md](../README.ko.md) · [README.md](../README.md))에서 분리한 내부 규칙·상수·가드·기록 필드·오류 코드 정본입니다.
 
@@ -125,7 +125,9 @@
   - 둘 다 생략하면 앞의 3개 슬롯은 `daily` 20회, 4번째 이후는 `http_429`.
 - **수리 생략 보존:** `agy` writer 수리 직전에 하루 한도가 소진되었거나 쓸 critic 슬롯이 없으면 `RepairSkippedError`로 수리를 건너뛰고 초안 노트를 보존합니다(`critic_status="report_only_quota_exhausted"`, `verified=false`).
 - **상태 파일 경로:** `%LOCALAPPDATA%/NoteFactory/quota_state.json`(POSIX: `$XDG_STATE_HOME/notefactory/quota_state.json` 또는 `~/.local/state/notefactory/quota_state.json`, 환경변수 `NOTEFACTORY_QUOTA_STATE_PATH`로 재지정).
-- **원자 저장 및 Windows 잠금 재시도(`_atomic_write_json_lf`):** 임시 파일에 Pure LF UTF-8 JSON을 쓴 뒤 `os.replace()`로 교체합니다. Windows에서 일시적 `PermissionError`(`winerror`가 `None`, `5`, `32`)가 발생하면 `(0.02, 0.04, 0.08, 0.16)`초 간격으로 최대 `4`회 재시도합니다.
+- **원자 저장·Windows 재시도·교차 경계(`EXDEV` / `WinError 17`) 폴백:** 임시 파일에 Pure LF UTF-8 JSON을 `fsync` 후 `os.replace()`로 교체하며, Windows 일시적 `PermissionError`(`winerror` `None`·`5`·`32`)는 `(0.02, 0.04, 0.08, 0.16)`초 간격으로 최대 `4`회 재시도합니다. 드라이브·앱 가상화 경계로 `EXDEV`/`WinError 17`이 발생하면 신규 파일은 배타 생성·검증, 기존 파일은 `.bak` 백업·검증과 폴백 교체(실패 시 복원, 복원 실패 시 백업 실재 시에만 보존 경로 안내)로 처리합니다.
+- **손상·비정상 한도 파일 차단:** 파일이 없을 때(`FileNotFoundError`)와 유효한 과거 태평양 날짜일 때만 `0회`로 초기화하며, 읽기/JSON/UTF-8 오류, 스키마·필수 카운터 키 누락, 미래·달력 무효·전각 날짜는 `0회` 리셋 없이 fail-closed 오류로 멈춥니다.
+- **Windows 앱 한도 분리 주의:** Windows 데스크톱 앱 안에서 한도 파일을 처음 만들면 일반 터미널과 횟수가 따로 세어질 수 있습니다. 하나로 세려면 OS 환경변수 `NOTEFACTORY_QUOTA_STATE_PATH`를 `%LOCALAPPDATA%` 밖으로 지정하십시오.
 
 ## 7. 장문 분할 검수 기준 (`resolve_critic_split_plan`)
 
@@ -191,6 +193,7 @@
 - Helium 사전 예상치는 실측 계수 확보 전까지 Hydrogen 계수를 임시 준용합니다.
 - writer와 critic이 서로 다른 `agy` 모델이면 `--subscription-approved-model`로 단일 모델을 고정할 때 검증이 실패합니다.
 - `--subscription-estimate-only`는 단건 `note_pipe.py` 전용입니다.
+- **Windows 앱 한도 파일 분리 가능성:** 한도 파일을 앱 안에서 처음 만들면 터미널과 횟수가 따로 세어질 수 있습니다. 하나로 세려면 OS 환경변수 `NOTEFACTORY_QUOTA_STATE_PATH`를 `%LOCALAPPDATA%` 밖으로 지정하십시오. 교차 경계 폴백 중 강제 종료(`SIGKILL`/정전)되면 대상 파일이 반쪽 상태로 남을 수 있으나 직전 검증된 `.bak`이 남고 다음 읽기는 fail-closed로 차단됩니다.
 
 ## 10. 종료 코드 및 주요 오류 코드
 

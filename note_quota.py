@@ -23,8 +23,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
-import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -33,9 +31,11 @@ from free_llm import (
     SUBSCRIPTION_VENDORS,
     is_high_quality_allowed_agy_route,
 )
+from note_run_record import _atomic_write_bytes
 
 _HTTP_429_WORD_RE = re.compile(r"\b429\b")
 _RAW_FIRST_TOKEN_RE = re.compile(r"[\s/|,;:]+")
+_PACIFIC_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 QUOTA_STATE_SCHEMA = "notefactory-quota-state/v1"
 HIGH_QUALITY_WRITER_DAILY_LIMIT = 20
@@ -52,6 +52,10 @@ REPO_ROOT = Path(__file__).resolve().parent
 
 class HighQualityConfigError(RuntimeError):
     """고품질 모드 비공개 라우트 설정 누락·형식 오류(fail-closed)."""
+
+
+class QuotaStateCorruptError(OSError):
+    """쿼터 상태 파일 읽기 실패·JSON/스키마 손상 시 fail-closed 정지 예외(0회 리셋 금지)."""
 
 
 class HighQualityQuotaExhaustedError(RuntimeError):
@@ -435,72 +439,103 @@ def _fresh_state(pacific_date: str, now_utc: datetime) -> dict[str, Any]:
     }
 
 
-_OS_REPLACE_RETRY_DELAYS = (0.02, 0.04, 0.08, 0.16)
-_RETRYABLE_WINERRORS = (None, 5, 32)
-
-
 def _atomic_write_json_lf(path: Path, payload: Mapping[str, Any]) -> None:
-    """임시 파일에 Pure LF UTF-8 JSON을 기록하고 `os.replace()`로 원자 교체한다."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Pure LF UTF-8 JSON을 공용 원자 저장 헬퍼로 기록한다(Windows 잠금 재시도·EXDEV 무손상 폴백)."""
     serialized = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(serialized)
-        for attempt in range(len(_OS_REPLACE_RETRY_DELAYS) + 1):
-            try:
-                os.replace(tmp_path, path)
-                break
-            except PermissionError as exc:
-                if (
-                    os.name != "nt"
-                    or getattr(exc, "winerror", None) not in _RETRYABLE_WINERRORS
-                    or attempt >= len(_OS_REPLACE_RETRY_DELAYS)
-                ):
-                    raise
-                time.sleep(_OS_REPLACE_RETRY_DELAYS[attempt])
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    _atomic_write_bytes(path, serialized)
 
 
 class QuotaStore:
-    """태평양 자정 기준 일일 요청 카운터 저장소."""
+    """태평양 자정 기준 일일 요청 카운터 저장소.
+
+    ponytail: 다중 프로세스 동시 갱신 파일 락은 미도입(단일 프로세스 기준; 병렬 실행 경합이 문제 되면 파일 락 추가).
+    """
 
     def __init__(self, state_path: Path | str | None = None) -> None:
         self.path = resolve_quota_state_path(state_path)
 
     def load(self, now_utc: datetime | None = None) -> dict[str, Any]:
-        """상태 파일을 읽고 태평양 날짜가 바뀌었으면 전 슬롯 카운터를 0으로 초기화한다."""
+        """상태 파일을 엄격 검증해 읽고, 유효한 과거 태평양 날짜일 때만 0으로 초기화한다."""
         utc_dt = datetime.now(timezone.utc) if now_utc is None else now_utc.astimezone(timezone.utc)
         today_pt = current_pacific_date(utc_dt)
-        if not self.path.is_file():
-            return _fresh_state(today_pt, utc_dt)
         try:
-            parsed = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raw_bytes = self.path.read_bytes()
+        except FileNotFoundError:
             return _fresh_state(today_pt, utc_dt)
-        if not isinstance(parsed, dict) or parsed.get("pacific_date") != today_pt:
+        except OSError as exc:
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일을 읽을 수 없습니다(0회 리셋 차단): {self.path} ({exc})"
+            ) from exc
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일이 손상되었거나 읽을 수 없습니다(0회 리셋 차단): {self.path} ({exc})"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일 루트가 JSON 객체가 아닙니다(0회 리셋 차단): {self.path}"
+            )
+        schema = parsed.get("schema")
+        if schema is not None and schema != QUOTA_STATE_SCHEMA:
+            raise QuotaStateCorruptError(
+                f"지원하지 않는 쿼터 상태 스키마입니다(0회 리셋 차단): {self.path} ({schema!r})"
+            )
+        pacific_date = parsed.get("pacific_date")
+        if not isinstance(pacific_date, str) or not _PACIFIC_DATE_RE.fullmatch(pacific_date):
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일의 pacific_date가 손상되었습니다(0회 리셋 차단): {self.path} ({pacific_date!r})"
+            )
+        try:
+            parsed_date = date.fromisoformat(pacific_date)
+        except ValueError as exc:
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일의 pacific_date가 유효한 달력 날짜가 아닙니다(0회 리셋 차단): {self.path} ({pacific_date!r})"
+            ) from exc
+        today_date = date.fromisoformat(today_pt)
+        if parsed_date < today_date:
             return _fresh_state(today_pt, utc_dt)
+        if parsed_date > today_date:
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일의 pacific_date가 미래 날짜입니다(0회 리셋 차단): {self.path} ({pacific_date!r} > {today_pt!r})"
+            )
 
         state = _fresh_state(today_pt, utc_dt)
         for map_key in ("writer_requests", "critic_requests"):
-            raw_map = parsed.get(map_key)
-            if isinstance(raw_map, dict):
-                state[map_key] = {
-                    str(k): int(v) for k, v in raw_map.items() if isinstance(v, int) and v >= 0
-                }
-        raw_429 = parsed.get("exhausted_by_429")
-        if isinstance(raw_429, dict):
-            state["exhausted_by_429"] = {str(k): bool(v) for k, v in raw_429.items()}
+            if map_key not in parsed:
+                raise QuotaStateCorruptError(
+                    f"쿼터 상태 파일에 필수 필드 {map_key}가 누락되었습니다(0회 리셋 차단): {self.path}"
+                )
+            raw_map = parsed[map_key]
+            if not isinstance(raw_map, dict):
+                raise QuotaStateCorruptError(
+                    f"쿼터 상태 파일의 {map_key} 필드가 객체가 아닙니다: {self.path}"
+                )
+            normalized: dict[str, int] = {}
+            for k, v in raw_map.items():
+                if type(v) is not int or v < 0:
+                    raise QuotaStateCorruptError(
+                        f"쿼터 상태 파일의 {map_key}[{k!r}] 값이 손상되었습니다: {v!r}"
+                    )
+                normalized[str(k)] = v
+            state[map_key] = normalized
+        if "exhausted_by_429" not in parsed:
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일에 필수 필드 exhausted_by_429가 누락되었습니다(0회 리셋 차단): {self.path}"
+            )
+        raw_429 = parsed["exhausted_by_429"]
+        if not isinstance(raw_429, dict):
+            raise QuotaStateCorruptError(
+                f"쿼터 상태 파일의 exhausted_by_429 필드가 객체가 아닙니다: {self.path}"
+            )
+        normalized_429: dict[str, bool] = {}
+        for k, v in raw_429.items():
+            if not isinstance(v, bool):
+                raise QuotaStateCorruptError(
+                    f"쿼터 상태 파일의 exhausted_by_429[{k!r}] 값이 불리언이 아닙니다: {v!r}"
+                )
+            normalized_429[str(k)] = v
+        state["exhausted_by_429"] = normalized_429
         if isinstance(parsed.get("updated_at_utc"), str):
             state["updated_at_utc"] = parsed["updated_at_utc"]
         return state
