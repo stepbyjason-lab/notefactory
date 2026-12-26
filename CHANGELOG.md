@@ -2,6 +2,43 @@
 
 All notable public-release changes are documented here.
 
+## [0.1.7] - 2026-12-26
+
+For technical rules, thresholds, run-record fields, and error codes, see [docs/high-quality-agy.md](docs/high-quality-agy.md).
+
+### Added
+
+- Selective Antigravity (`agy`) subscription support inside `--mode high_quality`: alongside API routes, you can configure approved Hydrogen and Helium models with an effort suffix while all other subscription vendors, aliases, and models remain blocked. `--mode subscription` stays blocked in this version.
+- Approval, usage check, estimate preview, and safety-guard flow for `high_quality` `agy` runs: requires `--subscription-approval-text` and ISO-8601 `--subscription-approved-at` (optional `--subscription-approved-vendor` and `--subscription-approved-model` checks), checks live remaining usage before consuming quota or calling the model, prints pre-run estimates and post-run comparisons to `stderr`, adds single-note `--subscription-estimate-only` (0 calls, no quota used; unsupported in `note_batch.py`), requires `--subscription-max-notes` for `agy` batches (stopping remaining items with zero extra calls when reached), records approval and usage comparison in `.run.json`, and stops before calling when an assembled brief exceeds the CLI size or model context limit.
+- Non-blocking suspicion classification alongside blocking residual findings after repair so uncertain candidates are surfaced for review instead of silently dropped or blocking every edit.
+- Startup check in `note_batch.py` that catches blocked subscription vendors, aliases, or unapproved `agy` routes before calling any item.
+- Expanded critic splitting for long notes (up to 4 slices) and lowered the 2-slice note-length threshold for large inputs.
+
+### Changed
+
+- Updated `.env.example` and CLI `--subscription-*` help text to explain that those options apply only to approved `agy` Hydrogen/Helium routes inside `--mode high_quality`, while `--mode subscription` remains blocked.
+- Blocked the `antigravity` alias in high-quality configuration checks and moved batch startup validation for blocked routes and missing `agy` approval or max-notes options ahead of item execution (exiting with code 1 before any call).
+- Avoided appending a duplicate `-medium` suffix to `agy` models that already include an effort suffix, and wrote dispatcher briefs with explicit LF line endings.
+- Applied the size guard, critic-exhaustion check, and daily quota check before repair on `high_quality` `agy` writers, preserving the draft note when repair is skipped.
+- Updated pre-run subscription estimates to model up to 4 critic slices on large inputs, 2 slices for smaller `agy` inputs, critic-only estimation when only critic slots use `agy`, and a conditional 1-time repair upper bound for `agy` writers. Helium provisionally reuses Hydrogen estimation coefficients until separately measured.
+- Extended post-repair residual checking to cover non-transcription advisory findings sent to repair, improved separator/tag normalization, reduced false matches on short words across word boundaries, and separated source-absence disclaimers from unchanged claims.
+- Tightened synthesis, critic, and repair prompts to discourage ungrounded tier/program/fee names and guessed English abbreviations or tickers, preserve preceding Q&A context plus subset and frequency qualifiers, avoid compressing separate statements into parentheticals or merging cause statements with numbers, avoid over-deleting accurate adjacent conditions during repair, and sync adopted numeric edits across sections.
+
+### Fixed
+
+- Recognized numbered list items written after Markdown bullet markers (`- 1.`, `* 2)`, `+ 3.`) so they are no longer falsely flagged as missing source numbers.
+- Retried transient Windows file-lock conflicts when updating the local quota state file.
+- Preserved the completed note when post-run `agy` usage lookup fails, recording the actual weekly usage drop as unmeasured.
+
+### Known limitations
+
+- `--mode subscription` remains blocked. In `--mode high_quality`, only approved `agy` Hydrogen/Helium routes with effort suffixes are allowed among subscription vendors.
+- Rewritten claims ending with an out-of-parentheses absence disclaimer and derived single-word or body cooccurrence hits without local-clause overlap are kept as non-blocking suspicion flags rather than blocking verification.
+- Long audio materials can still carry transcription or compression drift in amounts, names, or hedging expressions; verify important numbers against the original timestamp.
+- High-quality `agy` runs use the CLI dispatcher only and stop with exit code 1 when the assembled brief exceeds the size or context limit.
+- Pre-run estimates for `agy` Helium models provisionally reuse Hydrogen estimation coefficients until separate measurements exist.
+- `--subscription-estimate-only` is supported only in `note_pipe.py` (passing it to `note_batch.py` exits with code 2). When writer and critic use different `agy` models, pinning `--subscription-approved-model` to one model fails validation.
+
 ## [0.1.6] - 2026-12-25
 
 ### Added

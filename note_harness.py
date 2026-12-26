@@ -1855,6 +1855,33 @@ def _strip_korean_josa_for_grounding(token: str) -> str:
     return token
 
 
+def _extract_annotated_head_tokens(
+    claim: str,
+    *,
+    markers: Sequence[str] = _UNCERTAIN_PROMOTE_PAREN_ANNOTATION_MARKERS,
+) -> set[str]:
+    """`claim` 내 표기 병기 괄호의 선행어와 내부어 토큰 집합을 반환한다."""
+    annotated_head_tokens: set[str] = set()
+    for match in _UNCERTAIN_PROMOTE_PAREN_RE.finditer(claim):
+        inner = match.group(1).strip()
+        inner_cf = inner.casefold()
+        if not any(marker in inner_cf for marker in markers):
+            continue
+        for tok in _UNCERTAIN_PROMOTE_TOKEN_RE.findall(inner):
+            tok_c = normalize_grounding_compact(_strip_korean_josa_for_grounding(tok))
+            if tok_c:
+                annotated_head_tokens.add(tok_c)
+        prefix = claim[: match.start()]
+        head_match = _UNCERTAIN_PROMOTE_ANNOTATED_HEAD_RE.search(prefix)
+        if head_match:
+            head_c = normalize_grounding_compact(
+                _strip_korean_josa_for_grounding(head_match.group(1))
+            )
+            if head_c:
+                annotated_head_tokens.add(head_c)
+    return annotated_head_tokens
+
+
 def _should_promote_uncertain_finding(
     *,
     source_compact: str,
@@ -1891,25 +1918,13 @@ def _should_promote_uncertain_finding(
         return False, ""
 
     candidates: list[str] = []
-    annotated_head_tokens: set[str] = set()
+    annotated_head_tokens = _extract_annotated_head_tokens(claim)
 
-    # 1) claim 내 비병기 괄호 (...)에서 실질 토큰 후보 수집, 표기 병기 괄호의 선행어·내부어는 제외 목록에 기록
+    # 1) claim 내 비병기 괄호 (...)에서 실질 토큰 후보 수집(표기 병기 괄호 선행어·내부어는 위 헬퍼로 제외)
     for match in _UNCERTAIN_PROMOTE_PAREN_RE.finditer(claim):
         inner = match.group(1).strip()
         inner_cf = inner.casefold()
         if any(marker in inner_cf for marker in _UNCERTAIN_PROMOTE_PAREN_ANNOTATION_MARKERS):
-            for tok in _UNCERTAIN_PROMOTE_TOKEN_RE.findall(inner):
-                tok_c = normalize_grounding_compact(_strip_korean_josa_for_grounding(tok))
-                if tok_c:
-                    annotated_head_tokens.add(tok_c)
-            prefix = claim[: match.start()]
-            head_match = _UNCERTAIN_PROMOTE_ANNOTATED_HEAD_RE.search(prefix)
-            if head_match:
-                head_c = normalize_grounding_compact(
-                    _strip_korean_josa_for_grounding(head_match.group(1))
-                )
-                if head_c:
-                    annotated_head_tokens.add(head_c)
             continue
         toks = _UNCERTAIN_PROMOTE_TOKEN_RE.findall(inner)
         if len(toks) == 1:
@@ -2883,6 +2898,9 @@ _RESIDUAL_ABSENCE_TERMS: tuple[str, ...] = _UNCERTAIN_PROMOTE_ABSENCE_TERMS + (
     "원문 부재",
     "전사 부재",
 )
+_RESIDUAL_UNLISTED_TAIL_RE = re.compile(
+    r"미(?:명시|확인|기재)(?:됨|임|이다|입니다|상태)?(?:\s*\[t=[^\]]+\])*\s*[.!?]?\s*$"
+)
 _RESIDUAL_ABSENCE_PREDICATE_RE = re.compile(
     r"(?:(?:원문|전사|소스|텍스트\s*글)[^\n.,;()]{0,24}(?:없(?:다|음|고|으며|는|으나|었|을)|않(?:다|음|고|으며|는|으나|았|었)|미언급|부재))"
     r"|(?:(?:언급|등장|존재|표기|명시|확인|발견|사용|쓰이|제시|포함)(?:되지\s*않|하지\s*않|할\s*수\s*없|이\s*없|은\s*없|된\s*바\s*없))"
@@ -2943,7 +2961,7 @@ def _strip_source_notation_parens(text: str) -> str:
         inner_cf = inner.casefold()
         if any(marker in inner_cf for marker in _RESIDUAL_PAREN_ANNOTATION_MARKERS):
             return ""
-        if _has_absence_disclaimer(inner):
+        if _has_absence_disclaimer(inner) or _RESIDUAL_UNLISTED_TAIL_RE.search(inner) is not None:
             return ""
         return match.group(0)
 
@@ -2951,7 +2969,11 @@ def _strip_source_notation_parens(text: str) -> str:
 
 
 def _strip_absence_disclaimer_clauses(line: str) -> str:
-    """줄 전체를 면제하지 않고, 원문 부재 진술이 직접 걸린 괄호·절만 국소 제외한다(F1/F2/F7/F8)."""
+    """줄 전체를 면제하지 않고, 원문 부재 진술이 직접 걸린 괄호·명시적 부재 절만 국소 제외한다.
+
+    괄호 밖 `미명시/미확인/미기재` 종결 절은 검출 단계에서 삭제하지 않고,
+    분류 단계(`classify_post_repair_residual`)에서 미수리 `claim` 여부를 최우선 판정한다(안 A).
+    """
     without_parens = _strip_source_notation_parens(line)
     kept_clauses: list[str] = []
     for clause in _RESIDUAL_CLAUSE_BOUNDARY_RE.split(without_parens):
@@ -3068,10 +3090,51 @@ def _iter_non_fenced_note_lines(note: str) -> list[tuple[int, str, str]]:
     return rows
 
 
+_RESIDUAL_HTML_TAG_RE = re.compile(
+    r"</?(?:b|i|em|strong|code|mark|span|u|s|del|ins)\b[^>]*>", re.IGNORECASE
+)
+_RESIDUAL_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_RESIDUAL_WORD_SPLIT_PUNCT_RE = re.compile(r"[·•/—–()\[\]]")
+_RESIDUAL_WRAP_MARK_RE = re.compile(r"~~|[*_`\'\"「」『』‘’“”]")
+
+
+def _normalize_residual_ws(text: str) -> str:
+    """잔존 검출용 단일 기호 정규화 규칙(어절 경계 보존).
+
+    - `<br>` 태그와 어절 나눔 기호(`·•/—–()[]`)는 공백 `" "`으로 치환한다.
+    - 실제 HTML 인라인 서식 태그와 감싸기 강조·따옴표는 `""`로 제거해 꺾쇠 제목 등은 보존한다.
+    """
+    no_ts = _GROUNDING_TIMESTAMP_RE.sub(" ", text)
+    with_br_space = _RESIDUAL_BR_TAG_RE.sub(" ", no_ts)
+    no_html = _RESIDUAL_HTML_TAG_RE.sub("", with_br_space)
+    split_words = _RESIDUAL_WORD_SPLIT_PUNCT_RE.sub(" ", no_html)
+    no_wrap = _RESIDUAL_WRAP_MARK_RE.sub("", split_words)
+    return no_wrap.casefold()
+
+
+def _single_token_matches_contiguous(
+    target_compact: str,
+    cleaned_ws: str,
+    cleaned_compact: str,
+) -> bool:
+    """단일 어절 토큰 매칭(`_normalize_residual_ws` 단일 규칙 공유).
+
+    교차 어절 공백 제거 오탐 차단은 길이 3자 이하 짧은 토큰에만 적용하고,
+    4자 이상(`'생성형AI'`, `'무료입니다'` 등)은 `cleaned_compact` 매칭을 허용한다.
+    """
+    if target_compact not in cleaned_compact:
+        return False
+    if len(target_compact) <= 3:
+        return target_compact in _normalize_residual_ws(cleaned_ws)
+    return True
+
+
 def detect_post_repair_residual_claims(
     source_text: str,
     repaired_note: str,
     verified_ungrounded_findings: Sequence[Mapping[str, Any]],
+    *,
+    safe_advisory_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Repair 직후 원문 미존재로 지적된 `verified_ungrounded` 핵심 구문·조합이 수리된 노트에
     명시적 원문 표기 병기/부재 진술 예외 없이 그대로 잔존하는지 결정적(0 LLM)으로 점검한다.
@@ -3084,19 +3147,25 @@ def detect_post_repair_residual_claims(
       3) `absent_cooccurrence`: 숫자 미포함 복합 금지 구문의 인접 토큰 쌍 `(a, b)`가 원문에서
          근접 공기하지 않는데 수리 노트 동일 줄(예: 소제목)에 근접 공기한 채 잔존.
       4) `verbatim_claim_unchanged`: 길이 24자 이상의 지적 `claim` 원문이 수리 노트에 그대로 잔존.
+
+    `safe_advisory_only=True`일 때는 실제 Repair에 투입된 `advisory_uncertain_findings`를
+    대상으로 오탐 방지를 위해 STT 음차 정규화 항목을 제외하고, `verbatim_claim_unchanged` 및
+    표기 병기 괄호가 없는 `claim`의 `absent_phrase`만 선택 검사한다(안 A 트레이드오프:
+    병기 괄호 `claim`은 `absent_phrase` 생략, `verbatim_claim_unchanged` 검사는 유지).
     """
     if not repaired_note or not verified_ungrounded_findings:
         return []
 
     source_compact = normalize_grounding_compact(source_text)
     raw_rows = _iter_non_fenced_note_lines(repaired_note)
-    prepared_lines: list[tuple[int, str, str, str]] = []
+    prepared_lines: list[tuple[int, str, str, str, str]] = []
     for line_no, section_kind, raw_line in raw_rows:
         cleaned_line = _strip_absence_disclaimer_clauses(raw_line)
-        cleaned_compact = normalize_grounding_compact(cleaned_line)
+        cleaned_ws = _normalize_residual_ws(cleaned_line)
+        cleaned_compact = normalize_grounding_compact(cleaned_ws)
         if not cleaned_compact:
             continue
-        prepared_lines.append((line_no, section_kind, raw_line, cleaned_compact))
+        prepared_lines.append((line_no, section_kind, raw_line, cleaned_ws, cleaned_compact))
 
     residuals: list[dict[str, Any]] = []
     seen_keys: set[tuple[int, str, str, int]] = set()
@@ -3145,10 +3214,18 @@ def detect_post_repair_residual_claims(
         quote_compact = normalize_grounding_compact(quote)
         if not claim_compact:
             continue
+        if safe_advisory_only:
+            evidence_cf = evidence.casefold()
+            if any(term in evidence_cf for term in _UNCERTAIN_PROMOTE_STT_NORM_GUARD_TERMS):
+                continue
+            if "stt" in evidence_cf and any(
+                term in evidence_cf for term in _UNCERTAIN_PROMOTE_STT_ACTION_TERMS
+            ):
+                continue
 
         # 1) 미수정 원문 claim 그대로 잔존 점검
         if len(claim_compact) >= _RESIDUAL_VERBATIM_MIN_COMPACT_CHARS:
-            for line_no, section_kind, raw_line, cleaned_compact in prepared_lines:
+            for line_no, section_kind, raw_line, _cleaned_ws, cleaned_compact in prepared_lines:
                 if claim_compact in cleaned_compact:
                     _emit(
                         idx,
@@ -3161,6 +3238,16 @@ def detect_post_repair_residual_claims(
                         evidence,
                     )
                     break
+
+        # 안 A: safe_advisory_only에서 claim 내 표기 병기 괄호가 있으면 absent_phrase 단계를 생략한다.
+        if safe_advisory_only and any(
+            any(
+                marker in pm.group(1).casefold()
+                for marker in _RESIDUAL_PAREN_ANNOTATION_MARKERS
+            )
+            for pm in _UNCERTAIN_PROMOTE_PAREN_RE.finditer(claim)
+        ):
+            continue
 
         # 2) evidence 원문 부재 절에서 금지 구문·토큰·미공기 쌍 추출
         absence_clauses = [
@@ -3212,9 +3299,19 @@ def detect_post_repair_residual_claims(
 
         for phrase in candidate_phrases:
             phrase_compact = normalize_grounding_compact(phrase)
+            is_single_token_phrase = (
+                bool(phrase_compact) and phrase_compact == phrase.strip().casefold()
+            )
             phrase_matched = False
-            for line_no, section_kind, raw_line, cleaned_compact in prepared_lines:
-                if phrase_compact in cleaned_compact:
+            for line_no, section_kind, raw_line, cleaned_ws, cleaned_compact in prepared_lines:
+                phrase_hit = (
+                    _single_token_matches_contiguous(
+                        phrase_compact, cleaned_ws, cleaned_compact
+                    )
+                    if is_single_token_phrase
+                    else phrase_compact in cleaned_compact
+                )
+                if phrase_hit:
                     _emit(
                         idx,
                         "absent_phrase",
@@ -3227,6 +3324,10 @@ def detect_post_repair_residual_claims(
                     )
                     phrase_matched = True
                     break
+
+            # safe_advisory_only 모드에서는 오탐 방지를 위해 absent_phrase·verbatim_claim_unchanged만 검사
+            if safe_advisory_only:
+                continue
 
             # 숫자·비율 왜곡 구문('5% 하락' 등)은 개별 동사/일반어 오탐 방지를 위해 토큰 분해 제외
             if re.search(r"\d", phrase):
@@ -3251,9 +3352,12 @@ def detect_post_repair_residual_claims(
                         line_no,
                         section_kind,
                         raw_line,
+                        cleaned_ws,
                         cleaned_compact,
                     ) in prepared_lines:
-                        if tok_c in cleaned_compact:
+                        if _single_token_matches_contiguous(
+                            tok_c, cleaned_ws, cleaned_compact
+                        ):
                             _emit(
                                 idx,
                                 "absent_token",
@@ -3277,6 +3381,7 @@ def detect_post_repair_residual_claims(
                     line_no,
                     section_kind,
                     raw_line,
+                    _cleaned_ws,
                     cleaned_compact,
                 ) in prepared_lines:
                     if phrase_compact in cleaned_compact:
@@ -3297,6 +3402,220 @@ def detect_post_repair_residual_claims(
                         break
 
     return residuals
+
+
+_RESIDUAL_SENTENCE_SPLIT_RE = re.compile(r"[;.!?\n]+")
+_RESIDUAL_BOLD_LABEL_RE = re.compile(r"\*\*([^*\n]+?):\*\*|\*\*([^*\n]+?)\*\*\s*:")
+_RESIDUAL_LIST_LABEL_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])\s*(?:\*\*)?([^:\n;.!?*]{1,40}?)(?:\*\*)?\s*:"
+)
+_RESIDUAL_VERB_STEM_TAIL_RE = re.compile(
+    r"(?:한다|했다|하는|하며|하고|하면|된다|됐다|되는|되며|되고|되면|할|한|함)"
+)
+
+
+def _is_target_in_item_label(line: str, target_c: str) -> bool:
+    """`target_c`가 볼드 항목명(`**...target...:**` / `**...target...**:`) 또는
+    목록 항목명(`- target:`) 자리에 위치하는지 확인한다."""
+    if not line or not target_c:
+        return False
+    for m in _RESIDUAL_BOLD_LABEL_RE.finditer(line):
+        label = m.group(1) if m.group(1) is not None else m.group(2)
+        if target_c in normalize_grounding_compact(label):
+            return True
+    list_m = _RESIDUAL_LIST_LABEL_RE.match(line)
+    if list_m is not None:
+        label_c = normalize_grounding_compact(_strip_korean_josa_for_grounding(list_m.group(1)))
+        if label_c == target_c:
+            return True
+    return False
+
+
+def _split_local_clauses_for_target(line: str, target_c: str) -> list[str]:
+    """문장 종결·줄바꿈으로 먼저 나눈 뒤, 콜론(`:`) 앞 항목명이 `target_c`를 포함하면
+    그 콜론은 자르지 않고 뒤 본문 내용까지 같은 절로 묶어 반환한다."""
+    clauses: list[str] = []
+    for sentence in _RESIDUAL_SENTENCE_SPLIT_RE.split(line):
+        if not sentence.strip():
+            continue
+        parts = sentence.split(":")
+        if len(parts) == 1:
+            clauses.append(sentence)
+            continue
+        idx = 0
+        while idx < len(parts):
+            merged = parts[idx]
+            while (
+                idx + 1 < len(parts)
+                and target_c in normalize_grounding_compact(parts[idx])
+            ):
+                idx += 1
+                merged = f"{merged}:{parts[idx]}"
+            clauses.append(merged)
+            idx += 1
+    return clauses
+
+
+def _has_local_clause_claim_overlap(
+    line_for_check: str,
+    claim: str,
+    target_c: str,
+) -> bool | None:
+    """`target_c`가 매칭된 국소 절에 `claim`의 다른 내용 토큰이 겹치는지 판정한다.
+
+    판정할 매칭 절이나 비교할 다른 내용 토큰이 없으면 `None`(강등 금지 신호)을 반환한다.
+    """
+    claim_other_tokens: list[str] = []
+    seen_tok: set[str] = set()
+    for raw_tok in _UNCERTAIN_PROMOTE_TOKEN_RE.findall(claim):
+        tok_c = normalize_grounding_compact(_strip_korean_josa_for_grounding(raw_tok))
+        if (
+            len(tok_c) < 2
+            or tok_c.isdigit()
+            or tok_c in _RESIDUAL_NON_NOMINAL_STOPWORDS
+            or tok_c == target_c
+            or target_c in tok_c
+            or tok_c in seen_tok
+        ):
+            continue
+        seen_tok.add(tok_c)
+        claim_other_tokens.append(tok_c)
+
+    matched_clauses = [
+        clause
+        for clause in _split_local_clauses_for_target(line_for_check, target_c)
+        if target_c in normalize_grounding_compact(clause)
+    ]
+    if not matched_clauses or not claim_other_tokens:
+        return None
+    return any(
+        tok_c in normalize_grounding_compact(clause)
+        for clause in matched_clauses
+        for tok_c in claim_other_tokens
+    )
+
+
+def classify_post_repair_residual(
+    item: Mapping[str, Any],
+    *,
+    raw_line: str = "",
+) -> str:
+    """`detect_post_repair_residual_claims` 적발 항목을 결정적 구조 규칙만으로
+    확실(`"confirmed"`, `verified=False`)과 잠정 의심(`"suspect"`, 비차단 `flag`)으로 나눈다.
+
+    항목은 절대 삭제하지 않으며, 단어 목록·검체 고유명사 하드코딩 없이 다음 3축만 사용한다:
+      - S1: `body` 구간의 `absent_cooccurrence` (`heading`/`summary`는 `confirmed` 유지).
+      - S2: `body`/`caveat` 구간의 단일 어절 `absent_phrase`가 `claim`에서 독립 어절/조사·서술격
+        결합 없이 용언 활용 어미가 붙은 어간 조각으로만 등장하고, `raw_line` 국소 절에 `claim`의
+        다른 내용 토큰이 0개 겹치는 경우(`heading`/`summary`·미수리 줄은 `confirmed` 유지).
+      - S3: `body`/`caveat` 구간의 `absent_token` 또는 단일 어절 `absent_phrase` 중
+        (a) 볼드/목록 항목명(`**...target...:**` / `- target:`) 자리가 아니고, `raw_line`에서
+            `target`이 매칭된 국소 절(콜론 앞 항목명이 `target`을 포함하면 뒤 본문과 병합)에
+            `claim`의 다른 내용 토큰이 0개 겹치는 경우, 또는
+        (b) (`body` 구간 `absent_token` 한정) `target`은 `evidence` 부재 절의 단독 인용구가 아니고,
+            같은 부재 절이 `target`을 포함한 다어절 인용구와 그 안의 다른 단일 토큰을 단독 인용구로
+            지목했으며 그 토큰이 해당 줄에서 제거된 경우.
+    """
+    match_kind = str(item.get("match_kind") or "")
+    section_kind = str(item.get("section_kind") or "")
+    target = str(item.get("target") or "").strip()
+    claim = str(item.get("claim") or "").strip()
+    evidence = str(item.get("evidence") or "").strip()
+    line_for_check = raw_line if raw_line else str(item.get("excerpt") or "")
+
+    # R1/N1/N4: 지적된 claim이 현재 줄에 실질적으로 그대로 남아 있으면 길이·위치·꼬리 부재 진술과 무관하게 confirmed 유지
+    claim_c = normalize_grounding_compact(_strip_source_notation_parens(claim))
+    line_c = normalize_grounding_compact(_strip_source_notation_parens(line_for_check))
+    if claim_c and claim_c in line_c:
+        return "confirmed"
+
+    # 안 A(N1/N2): 미수리 claim 원문이 줄에 없고 괄호 밖 문장 끝이 `미명시/미확인/미기재` 부재 종결이면
+    # (`가능성`/`추정` 재주장이 섞이지 않은 경우) 항목을 삭제하지 않고 비차단 `suspect`로 노출한다.
+    unlisted_check = _strip_source_notation_parens(line_for_check)
+    if (
+        _RESIDUAL_UNLISTED_TAIL_RE.search(unlisted_check) is not None
+        and "가능성" not in unlisted_check
+        and "추정" not in unlisted_check
+    ):
+        return "suspect"
+
+    # S1: body 구간의 absent_cooccurrence (heading/summary 미공기는 confirmed 보존)
+    if match_kind == "absent_cooccurrence" and section_kind == "body":
+        return "suspect"
+
+    target_c = normalize_grounding_compact(_strip_korean_josa_for_grounding(target))
+
+    # S2: body/caveat 구간의 단일 어절 absent_phrase가 claim 안에서 용언 어미가 붙은
+    # 어간 조각으로만 등장하고, raw_line 국소 절에 claim의 다른 내용 토큰이 0개 겹침
+    if (
+        match_kind == "absent_phrase"
+        and section_kind in {"body", "caveat"}
+        and len(target) >= 2
+        and not re.search(r"\s", target)
+        and target_c
+    ):
+        escaped = re.escape(target)
+        occ_tokens = re.findall(rf"[0-9A-Za-z가-힣]*{escaped}[0-9A-Za-z가-힣]*", claim)
+        if occ_tokens and all(
+            tok.startswith(target)
+            and tok != target
+            and _RESIDUAL_VERB_STEM_TAIL_RE.fullmatch(tok[len(target) :]) is not None
+            for tok in occ_tokens
+        ):
+            if _has_local_clause_claim_overlap(line_for_check, claim, target_c) is False:
+                return "suspect"
+
+    # S3: body/caveat 구간의 absent_token·단일 어절 absent_phrase 우연/파생 매칭
+    is_single_word_absent_phrase = (
+        match_kind == "absent_phrase"
+        and len(target_c) >= 2
+        and not re.search(r"\s", target)
+    )
+    if section_kind in {"body", "caveat"} and (
+        match_kind == "absent_token" or is_single_word_absent_phrase
+    ):
+        if not target_c:
+            return "confirmed"
+
+        # S3-a: 볼드/목록 항목명 자리는 무조건 confirmed 유지, 그 외에는 국소 절 0-겹침 시 suspect
+        if not _is_target_in_item_label(line_for_check, target_c):
+            if _has_local_clause_claim_overlap(line_for_check, claim, target_c) is False:
+                return "suspect"
+
+        # S3-b: evidence 부재 절의 단독 인용 핵심 토큰이 이미 해당 줄에서 제거된 파생 토큰(body absent_token 한정)
+        if match_kind == "absent_token" and section_kind == "body":
+            absence_clauses = [
+                clause
+                for clause in _UNCERTAIN_PROMOTE_CLAUSE_SPLIT_RE.split(evidence)
+                if _has_absence_disclaimer(clause)
+            ]
+            single_tok_quotes: set[str] = set()
+            multi_tok_phrases: list[list[str]] = []
+            for clause in absence_clauses:
+                for m in _RESIDUAL_QUOTED_RE.finditer(clause):
+                    quoted = next((g for g in m.groups() if g is not None), "").strip().strip("()")
+                    toks = [
+                        normalize_grounding_compact(_strip_korean_josa_for_grounding(t))
+                        for t in _UNCERTAIN_PROMOTE_TOKEN_RE.findall(quoted)
+                    ]
+                    toks = [t for t in toks if len(t) >= 2 and not t.isdigit()]
+                    if len(toks) == 1:
+                        single_tok_quotes.add(toks[0])
+                    elif len(toks) >= 2:
+                        multi_tok_phrases.append(toks)
+
+            line_compact = normalize_grounding_compact(line_for_check)
+            if target_c not in single_tok_quotes:
+                for p_toks in multi_tok_phrases:
+                    if target_c not in p_toks:
+                        continue
+                    other_singles = [
+                        k for k in p_toks if k != target_c and k in single_tok_quotes
+                    ]
+                    if other_singles and all(k not in line_compact for k in other_singles):
+                        return "suspect"
+
+    return "confirmed"
 
 
 def _run_repair_pass(
@@ -3347,6 +3666,43 @@ def _run_repair_pass(
 
 
 _LONG_DOC_SPLIT_SINGLE_SECTION_MIN_CHARS = 6_000
+LONG_DOC_SPLIT_MIN_SOURCE_BYTES = 150_000
+LONG_NOTE_SPLIT_MIN_SOURCE_BYTES = 100_000
+LONG_NOTE_SPLIT_MIN_NOTE_CHARS = 10_000
+LONG_NOTE_SPLIT_STANDALONE_MIN_CHARS = 14_000
+
+
+class RepairSkippedError(RuntimeError):
+    """수리 호출 직전에 허가·한도 사유로 수리를 생략하고 초안 노트를 보존하기 위한 신호."""
+
+    def __init__(self, reason: str = "quota_exhausted") -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def resolve_critic_split_plan(
+    *,
+    split_enabled: bool,
+    source_bytes: int,
+    note_chars: int,
+    min_source_bytes: int = LONG_DOC_SPLIT_MIN_SOURCE_BYTES,
+    min_source_bytes_2slice: int = LONG_NOTE_SPLIT_MIN_SOURCE_BYTES,
+    min_note_chars_2slice: int = LONG_NOTE_SPLIT_MIN_NOTE_CHARS,
+    min_note_chars_2slice_standalone: int = LONG_NOTE_SPLIT_STANDALONE_MIN_CHARS,
+) -> tuple[bool, int, str]:
+    """하네스 검수 분할 여부·최대 슬라이스 수(1·2·3·4)·사유 코드를 단일 정본으로 반환한다."""
+    if not split_enabled:
+        return False, 1, "none"
+    if source_bytes > min_source_bytes_2slice and note_chars >= min_note_chars_2slice_standalone:
+        return True, 4, "long_note_4slice"
+    if source_bytes > min_source_bytes:
+        return True, 3, "source_bytes_3slice"
+    if (
+        (source_bytes > min_source_bytes_2slice and note_chars >= min_note_chars_2slice)
+        or note_chars >= min_note_chars_2slice_standalone
+    ):
+        return True, 2, "long_note_2slice"
+    return False, 1, "none"
 _LONG_DOC_CODE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
@@ -3633,10 +3989,10 @@ def run_harness(
     enumeration_source_text: str | None = None,
     enable_grounded_critic_filter: bool = False,
     enable_long_doc_split_critic: bool = False,
-    long_doc_split_min_source_bytes: int = 150_000,
-    long_note_split_min_source_bytes: int = 100_000,
-    long_note_split_min_note_chars: int = 12_000,
-    long_note_split_standalone_min_chars: int = 14_000,
+    long_doc_split_min_source_bytes: int = LONG_DOC_SPLIT_MIN_SOURCE_BYTES,
+    long_note_split_min_source_bytes: int = LONG_NOTE_SPLIT_MIN_SOURCE_BYTES,
+    long_note_split_min_note_chars: int = LONG_NOTE_SPLIT_MIN_NOTE_CHARS,
+    long_note_split_standalone_min_chars: int = LONG_NOTE_SPLIT_STANDALONE_MIN_CHARS,
     can_run_repair_fn: Callable[[list[Finding], list[dict]], bool] | None = None,
     repair_generate_fn: Callable[..., dict] | None = None,
     critic_source_override: str | None = None,
@@ -3805,24 +4161,15 @@ def run_harness(
         source_bytes = len(critic_source_text.encode("utf-8"))
         note_chars = len(note)
         split_enabled = bool(enable_grounded_critic_filter and enable_long_doc_split_critic)
-        if split_enabled and source_bytes > long_doc_split_min_source_bytes:
-            split_triggered = True
-            target_max_slices = 3
-            split_trigger_reason = "source_bytes_3slice"
-        elif split_enabled and (
-            (
-                source_bytes > long_note_split_min_source_bytes
-                and note_chars >= long_note_split_min_note_chars
-            )
-            or note_chars >= long_note_split_standalone_min_chars
-        ):
-            split_triggered = True
-            target_max_slices = 2
-            split_trigger_reason = "long_note_2slice"
-        else:
-            split_triggered = False
-            target_max_slices = 1
-            split_trigger_reason = "none"
+        split_triggered, target_max_slices, split_trigger_reason = resolve_critic_split_plan(
+            split_enabled=split_enabled,
+            source_bytes=source_bytes,
+            note_chars=note_chars,
+            min_source_bytes=long_doc_split_min_source_bytes,
+            min_source_bytes_2slice=long_note_split_min_source_bytes,
+            min_note_chars_2slice=long_note_split_min_note_chars,
+            min_note_chars_2slice_standalone=long_note_split_standalone_min_chars,
+        )
         slices = (
             split_note_for_long_doc_critic(note, max_slices=target_max_slices)
             if split_triggered
@@ -3953,7 +4300,9 @@ def run_harness(
     critic_repair_attempted_count = 0
     advisory_repair_attempted_count = 0
     pending_advisory_findings = list(advisory_uncertain_findings)
+    attempted_advisory_findings: list[dict[str, Any]] = []
     post_repair_residual_findings: list[dict[str, Any]] = []
+    post_repair_residual_suspect_findings: list[dict[str, Any]] = []
     repair_skipped_reason: str | None = None
     # round-35 §E — 회차마다 무엇이 남았는지 기록한다. 이게 없으면 "예산을 늘리면
     # 수렴하는가"를 물을 수가 없다 — 지금까지는 마지막 상태만 남고 과정이 버려졌다.
@@ -3970,16 +4319,20 @@ def run_harness(
             break
         _repair_started = time.monotonic()
         _findings_before = sorted({f.kind for f in findings})
-        note, repair_usage = _run_repair_pass(
-            transcript,
-            note,
-            findings,
-            critic_findings,
-            active_repair_generate_fn,
-            prompts_dir=prompts_dir,
-            source_contract_prompt=source_contract_prompt,
-            advisory_critic_findings=pending_advisory_findings,
-        )
+        try:
+            note, repair_usage = _run_repair_pass(
+                transcript,
+                note,
+                findings,
+                critic_findings,
+                active_repair_generate_fn,
+                prompts_dir=prompts_dir,
+                source_contract_prompt=source_contract_prompt,
+                advisory_critic_findings=pending_advisory_findings,
+            )
+        except RepairSkippedError as exc:
+            repair_skipped_reason = exc.reason
+            break
         passes_run.append("repair")
         pass_usages.append(repair_usage)
         remaining_budget -= 1
@@ -4014,7 +4367,9 @@ def run_harness(
         gate_result.meta["source_contract_omissions"] = [
             finding.detail for finding in contract_findings
         ]
-        post_repair_residual_findings = (
+        if pending_advisory_findings:
+            attempted_advisory_findings = list(pending_advisory_findings)
+        residual_vu = (
             detect_post_repair_residual_claims(
                 transcript,
                 note,
@@ -4023,6 +4378,43 @@ def run_harness(
             if verified_ungrounded_findings
             else []
         )
+        residual_adv = (
+            detect_post_repair_residual_claims(
+                transcript,
+                note,
+                attempted_advisory_findings,
+                safe_advisory_only=True,
+            )
+            if attempted_advisory_findings
+            else []
+        )
+        seen_residual_keys = {
+            (r["match_kind"], r["target"], r["line"]) for r in residual_vu
+        }
+        vu_offset = len(verified_ungrounded_findings)
+        all_residual_findings = list(residual_vu)
+        for adv_item in residual_adv:
+            rkey = (adv_item["match_kind"], adv_item["target"], adv_item["line"])
+            if rkey in seen_residual_keys:
+                continue
+            seen_residual_keys.add(rkey)
+            merged_adv = dict(adv_item)
+            merged_adv["finding_index"] = vu_offset + int(adv_item["finding_index"])
+            all_residual_findings.append(merged_adv)
+        note_lines = note.splitlines()
+        post_repair_residual_findings = []
+        post_repair_residual_suspect_findings = []
+        for item in all_residual_findings:
+            line_idx = int(item.get("line") or 0) - 1
+            raw_line = (
+                note_lines[line_idx]
+                if 0 <= line_idx < len(note_lines)
+                else str(item.get("excerpt") or "")
+            )
+            if classify_post_repair_residual(item, raw_line=raw_line) == "suspect":
+                post_repair_residual_suspect_findings.append(item)
+            else:
+                post_repair_residual_findings.append(item)
         residual_gate_findings = [
             Finding(
                 kind="post_repair_residual",
@@ -4034,6 +4426,17 @@ def run_harness(
                 context=str(item.get("excerpt") or ""),
             )
             for item in post_repair_residual_findings
+        ] + [
+            Finding(
+                kind="post_repair_residual_suspect",
+                detail=(
+                    f"[{item['section_kind']} L{item['line']}] "
+                    f"{item['match_kind']}: {item['target']} — "
+                    "잠정 의심 잔존 후보(비차단 참고)"
+                ),
+                context=str(item.get("excerpt") or ""),
+            )
+            for item in post_repair_residual_suspect_findings
         ]
         findings = [*gate_result.findings, *contract_findings, *residual_gate_findings]
 
@@ -4056,6 +4459,7 @@ def run_harness(
             "after": sorted({f.kind for f in findings}),
             "after_detail": [f"{f.kind}: {f.detail[:120]}" for f in findings],
             "post_repair_residual_count": len(post_repair_residual_findings),
+            "post_repair_residual_suspect_count": len(post_repair_residual_suspect_findings),
             "verified": verified,
             "seconds": round(time.monotonic() - _repair_started, 1),
         })
@@ -4070,6 +4474,8 @@ def run_harness(
     meta["dense_uncertain_repair_triggered"] = dense_uncertain_repair_triggered
     meta["post_repair_residual_findings"] = post_repair_residual_findings
     meta["post_repair_residual_count"] = len(post_repair_residual_findings)
+    meta["post_repair_residual_suspect_findings"] = post_repair_residual_suspect_findings
+    meta["post_repair_residual_suspect_count"] = len(post_repair_residual_suspect_findings)
     # round-33-H1: repair를 돌리지 않는 경로(전사)에서도 critic이 지적한 문장을
     # 버리지 않고 진단으로 남긴다.
     meta["critic_findings"] = list(critic_findings_for_copy_report)

@@ -93,6 +93,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from note_pipe import (  # noqa: E402
+    ENV_FILE,
     EXIT_CODE_HIGH_QUALITY_QUOTA_EXHAUSTED,
     EXIT_CODE_RECOLLECT_REQUIRED,
     NotePipeError,
@@ -105,7 +106,12 @@ from note_pipe import (  # noqa: E402
     sanitize_vault_note_name,
     select_source_kind,
 )
-from note_quota import HIGH_QUALITY_EXHAUSTED_PROMPT  # noqa: E402
+from note_quota import (  # noqa: E402
+    HIGH_QUALITY_EXHAUSTED_PROMPT,
+    HighQualityConfigError,
+    load_high_quality_config,
+    raw_high_quality_env_has_subscription_route,
+)
 from note_run_record import (  # noqa: E402
     RunRecordError,
     find_verified_run_record_or_none,
@@ -121,6 +127,7 @@ from subscription_mode import (  # noqa: E402
     SubscriptionApprovalRequiredError,
     SubscriptionMaxNotesExceededError,
     SubscriptionModeError,
+    build_agy_high_quality_estimation_spec,
     require_subscription_mode_unlocked,
     resolve_subscription_model,
     validate_subscription_approval,
@@ -630,6 +637,21 @@ def build_pipe_argv(
         argv.extend(["--mode", mode])
         if mode == "high_quality":
             argv.append("--non-interactive")
+            has_approval_arg = False
+            if subscription_approval_text:
+                argv.extend(["--subscription-approval-text", subscription_approval_text])
+                has_approval_arg = True
+            if subscription_approved_at:
+                argv.extend(["--subscription-approved-at", subscription_approved_at])
+                has_approval_arg = True
+            if subscription_approved_vendor:
+                argv.extend(["--subscription-approved-vendor", subscription_approved_vendor])
+                has_approval_arg = True
+            if subscription_approved_model:
+                argv.extend(["--subscription-approved-model", subscription_approved_model])
+                has_approval_arg = True
+            if has_approval_arg:
+                argv.extend(["--subscription-max-notes", "1"])
         elif mode == "subscription":
             if subscription_vendor:
                 argv.extend(["--subscription-vendor", subscription_vendor])
@@ -1605,7 +1627,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     subscription_group = parser.add_argument_group(
         "구독 모드(이 버전에서는 막혀 있음)",
-        "--mode subscription은 안내를 내고 종료 코드 1로 끝나며, 아래 옵션은 효과가 없습니다.",
+        "--mode subscription은 안내를 내고 종료 코드 1로 끝납니다(아래 옵션 무효). "
+        "단, 승인·시각·벤더·모델·최대 편수 옵션은 --mode high_quality의 agy(Hydrogen·Helium) 경로에 필요합니다.",
     )
     subscription_group.add_argument(
         "--subscription-vendor",
@@ -1778,7 +1801,7 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         results = run_batch(items, config=config)
-    except SubscriptionModeError as exc:
+    except (SubscriptionModeError, HighQualityConfigError) as exc:
         logger.error("%s", exc)
         raise SystemExit(1) from exc
 
@@ -1826,6 +1849,43 @@ def run_batch(
         )
         subscription_max_notes = int(config.subscription_max_notes)
 
+    elif config.mode == "high_quality":
+        try:
+            hq_cfg = load_high_quality_config(env_file=ENV_FILE)
+        except HighQualityConfigError:
+            # 오류 문구가 아니라 raw HIGH_QUALITY_* 값에 구독 벤더·별칭이 들었는지 직접 판정한다.
+            if raw_high_quality_env_has_subscription_route(env_file=ENV_FILE):
+                raise
+            hq_cfg = None
+        if hq_cfg is not None:
+            agy_models: list[str] = []
+            for candidate_provider, candidate_model in (
+                (hq_cfg.writer.provider, hq_cfg.writer.model),
+                *((slot.provider, slot.model) for slot in hq_cfg.critic_slots),
+            ):
+                if candidate_provider.lower() == "agy":
+                    norm_m = candidate_model.strip().lower()
+                    if norm_m not in agy_models:
+                        agy_models.append(norm_m)
+            if agy_models:
+                if config.subscription_max_notes is None:
+                    raise SubscriptionApprovalRequiredError(
+                        "고품질 모드 agy 일괄 실행은 --subscription-max-notes 승인이 필수입니다. 호출 0회로 중단합니다."
+                    )
+                for agy_model in agy_models:
+                    agy_spec = build_agy_high_quality_estimation_spec(agy_model)
+                    validate_subscription_approval(
+                        spec=agy_spec,
+                        approval_text=config.subscription_approval_text,
+                        approved_at=config.subscription_approved_at,
+                        approved_vendor=config.subscription_approved_vendor,
+                        approved_model=config.subscription_approved_model,
+                        max_notes=config.subscription_max_notes,
+                        requested_notes=1,
+                        critic_policy="high_quality_flash",
+                    )
+                subscription_max_notes = int(config.subscription_max_notes)
+
     vault_write_count = [0]
     subscription_dispatched = 0
     results: list[ItemResult] = []
@@ -1836,9 +1896,9 @@ def run_batch(
         assigned = assignment_map.get(item.index)
         assigned_provider, assigned_model = assigned if assigned is not None else (None, None)
 
-        # 구독 모드 승인 최대 편 수 도달 시 초과 지점에서 모델 호출 0회로 즉시 정지
+        # 구독·고품질 agy 모드 승인 최대 편 수 도달 시 초과 지점에서 모델 호출 0회로 즉시 정지
         if (
-            config.mode == "subscription"
+            config.mode in {"subscription", "high_quality"}
             and subscription_max_notes is not None
             and subscription_dispatched >= subscription_max_notes
         ):
@@ -1929,10 +1989,14 @@ def run_batch(
             )
         results.append(result)
 
-        if config.mode == "subscription" and result.outcome not in {
-            _OUTCOME_NO_SYNTHESIS_SOURCE,
-            _OUTCOME_RECOLLECT_REQUIRED,
-        }:
+        if (
+            config.mode in {"subscription", "high_quality"}
+            and subscription_max_notes is not None
+            and result.outcome not in {
+                _OUTCOME_NO_SYNTHESIS_SOURCE,
+                _OUTCOME_RECOLLECT_REQUIRED,
+            }
+        ):
             if any(rec.pipe_exit_code is not None for rec in result.records):
                 subscription_dispatched += 1
 

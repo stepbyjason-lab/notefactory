@@ -24,12 +24,18 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from free_llm import SUBSCRIPTION_VENDORS
+from free_llm import (
+    SUBSCRIPTION_VENDOR_ALIASES,
+    SUBSCRIPTION_VENDORS,
+    is_high_quality_allowed_agy_route,
+)
 
 _HTTP_429_WORD_RE = re.compile(r"\b429\b")
+_RAW_FIRST_TOKEN_RE = re.compile(r"[\s/|,;:]+")
 
 QUOTA_STATE_SCHEMA = "notefactory-quota-state/v1"
 HIGH_QUALITY_WRITER_DAILY_LIMIT = 20
@@ -217,12 +223,19 @@ def _parse_provider_model(raw: str, *, field_name: str) -> tuple[str, str]:
         raise HighQualityConfigError(
             f"{field_name} 항목에 provider 또는 model이 비어 있습니다: {raw!r}"
         )
-    # 구독 벤더는 승인·사용량 검사가 있는 길로만 써야 한다(D-19). 쓰기·검수 route가 모두 여기를 지난다.
-    if provider.lower() in SUBSCRIPTION_VENDORS:
-        raise HighQualityConfigError(
-            f"{field_name}에는 구독 벤더({', '.join(sorted(SUBSCRIPTION_VENDORS))})를 쓸 수 없습니다: "
-            f"{raw!r}. API 경로를 적으세요(예: gemini:모델). 모델을 부르지 않았습니다."
-        )
+    # 구독 벤더는 원칙적으로 거부하되, 고품질 모드 allowlist를 통과한 agy(Hydrogen·Helium)만
+    # 승인·사용량 검사가 붙는 실행기로 넘긴다(D-19·D-31·D-35).
+    provider_lower = provider.lower()
+    if provider_lower in SUBSCRIPTION_VENDORS or provider_lower in SUBSCRIPTION_VENDOR_ALIASES:
+        if not is_high_quality_allowed_agy_route(provider_lower, model):
+            blocked_names = sorted(SUBSCRIPTION_VENDORS | SUBSCRIPTION_VENDOR_ALIASES)
+            raise HighQualityConfigError(
+                f"{field_name}에는 구독 벤더({', '.join(blocked_names)})를 쓸 수 없습니다"
+                "(단, agy의 Hydrogen·Helium은 effort 접미사 포함 시 허용): "
+                f"{raw!r}. API 경로 또는 허용된 agy 모델을 적으세요. 모델을 부르지 않았습니다."
+            )
+        provider = provider_lower
+        model = model.lower()
     return provider, model
 
 
@@ -304,6 +317,40 @@ def parse_critic_route_slots(
             )
         )
     return tuple(slots)
+
+
+def raw_high_quality_env_has_subscription_route(
+    *,
+    env_file: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """파싱 오류 여부와 무관하게 HIGH_QUALITY_* raw 값에 구독 벤더·별칭이 섞였는지 직접 판정한다."""
+    env_map = dict(os.environ if environ is None else environ)
+    target_env_file = Path(env_file) if env_file is not None else (REPO_ROOT / ".env.local")
+    file_values = _read_env_file_values(target_env_file)
+    blocked = SUBSCRIPTION_VENDORS | SUBSCRIPTION_VENDOR_ALIASES
+
+    def _get(key: str) -> str:
+        val = env_map.get(key)
+        if val is not None and val.strip():
+            return val.strip()
+        return file_values.get(key, "").strip()
+
+    raw_values = [_get(HIGH_QUALITY_WRITER_ENV_KEY)]
+    raw_critics = _get(HIGH_QUALITY_CRITIC_ENV_KEY)
+    if raw_critics:
+        raw_values.extend(item.strip() for item in raw_critics.split(",") if item.strip())
+
+    for item in raw_values:
+        if not item:
+            continue
+        route_part = item.split("|", 1)[0].strip()
+        if not route_part:
+            continue
+        first_token = _RAW_FIRST_TOKEN_RE.split(route_part, maxsplit=1)[0].strip().lower()
+        if first_token in blocked:
+            return True
+    return False
 
 
 def load_high_quality_config(
@@ -388,6 +435,10 @@ def _fresh_state(pacific_date: str, now_utc: datetime) -> dict[str, Any]:
     }
 
 
+_OS_REPLACE_RETRY_DELAYS = (0.02, 0.04, 0.08, 0.16)
+_RETRYABLE_WINERRORS = (None, 5, 32)
+
+
 def _atomic_write_json_lf(path: Path, payload: Mapping[str, Any]) -> None:
     """임시 파일에 Pure LF UTF-8 JSON을 기록하고 `os.replace()`로 원자 교체한다."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -401,7 +452,18 @@ def _atomic_write_json_lf(path: Path, payload: Mapping[str, Any]) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(serialized)
-        os.replace(tmp_path, path)
+        for attempt in range(len(_OS_REPLACE_RETRY_DELAYS) + 1):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError as exc:
+                if (
+                    os.name != "nt"
+                    or getattr(exc, "winerror", None) not in _RETRYABLE_WINERRORS
+                    or attempt >= len(_OS_REPLACE_RETRY_DELAYS)
+                ):
+                    raise
+                time.sleep(_OS_REPLACE_RETRY_DELAYS[attempt])
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)

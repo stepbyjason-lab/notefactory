@@ -125,6 +125,7 @@ from subscription_mode import (  # noqa: E402
     DEFAULT_SUBSCRIPTION_MODEL,
     DEFAULT_SUBSCRIPTION_VENDOR,
     VALID_SUBSCRIPTION_CRITIC_POLICIES,
+    AG_CASCADE_THRESHOLD_BYTES,
     AgCascadeInputTruncatedError,
     SubscriptionApproval,
     SubscriptionApprovalRequiredError,
@@ -135,6 +136,7 @@ from subscription_mode import (  # noqa: E402
     SubscriptionModelBlockedError,
     SubscriptionModelSpec,
     SubscriptionUsageUnavailableError,
+    build_agy_high_quality_estimation_spec,
     build_codex_luna_m5_m6_polish_prompt,
     build_deterministic_m6_audit_hints,
     build_usage_comparison,
@@ -147,6 +149,7 @@ from subscription_mode import (  # noqa: E402
     format_codex_luna_m5_m6_sheet,
     format_subscription_estimate,
     format_usage_comparison,
+    is_permanently_excluded_model,
     require_subscription_mode_unlocked,
     resolve_subscription_model,
     sanitize_prompt_boilerplate_leaks,
@@ -161,12 +164,14 @@ from free_llm import (  # noqa: E402
     RetryPolicy,
     StreamingUnavailableError,
     find_dispatch,
+    is_high_quality_allowed_agy_route,
     parse_env_file,
 )
 from note_harness import (  # noqa: E402
     DEFAULT_PROMPTS_DIR,
     HarnessError,
     HarnessResult,
+    RepairSkippedError,
     TruncationSuspectedError,
     _VALID_CRITIC_LENSES,
     _normalize_critic_lens,
@@ -1071,6 +1076,35 @@ class _AgCascadeClient:
         return response
 
 
+def _assert_agy_hq_cli_brief_within_limit(
+    brief_text: str,
+    *,
+    stage: str,
+    model: str,
+    source_text: str,
+    spec: SubscriptionModelSpec,
+    content_source_chars: int,
+) -> None:
+    """고품질 agy CLI 경로의 조립 브리프가 180,000 B(및 모델 컨텍스트)를 넘으면 호출 0회로 차단한다."""
+    source_bytes = len(source_text.encode("utf-8"))
+    brief_bytes = len(brief_text.encode("utf-8"))
+    if brief_bytes > AG_CASCADE_THRESHOLD_BYTES:
+        raise SubscriptionInputTooLargeError(
+            f"고품질 모드 agy CLI 경로({stage}, {model})의 조립 브리프({brief_bytes:,} B)가 "
+            f"안전 상한({AG_CASCADE_THRESHOLD_BYTES:,} B)을 초과해 호출 0회로 중단했습니다. "
+            "원문 또는 초안 크기를 줄여 실행하십시오.",
+            source_utf8_bytes=source_bytes,
+            assembled_brief_utf8_bytes=brief_bytes,
+        )
+    check_subscription_context_limit(
+        "agy",
+        source_text=source_text,
+        assembled_brief_text=brief_text,
+        spec=spec,
+        content_source_chars=content_source_chars,
+    )
+
+
 def _make_high_quality_critic_fn(
     critic_slots: Sequence[CriticRouteSlot],
     *,
@@ -1082,11 +1116,13 @@ def _make_high_quality_critic_fn(
     model_reported_sink: list[str],
     now_utc: Any = None,
     client_factory: Callable[..., Any] | None = None,
+    receipts_sink: list[dict[str, Any]] | None = None,
 ) -> Callable[[str, str], dict]:
     """고품질 검수 4슬롯 순차 폴백 함수(전 슬롯 소진·실패 시 무료 풀 대체 절대 금지)."""
     # 프롬프트 존재를 사전 검증(fail-fast)
     make_free_critic_fn(object(), prompts_dir=prompts_dir)
     factory = client_factory or build_harness_client
+    critic_sys_cache: list[str] = []
 
     def _critic(source_text: str, note: str) -> dict:
         slot_reasons: list[str] = []
@@ -1095,6 +1131,20 @@ def _make_high_quality_critic_fn(
             if not usable:
                 slot_reasons.append(f"slot#{slot.slot_index}:{status_reason}")
                 continue
+            if slot.provider.lower() == "agy":
+                if not critic_sys_cache:
+                    critic_sys_cache.append(load_prompt("harness/critic.md", prompts_dir=prompts_dir))
+                user_payload = f"{source_text}\n\n---\n\n[노트]\n{note}"
+                critic_brief = compose_subscription_brief_text(critic_sys_cache[0], user_payload)
+                # 선차감·발송 직전에 180,000 B 안전 상한 검사(예외 삼키지 않고 즉시 fail-closed)
+                _assert_agy_hq_cli_brief_within_limit(
+                    critic_brief,
+                    stage="critic",
+                    model=slot.model,
+                    source_text=user_payload,
+                    spec=build_agy_high_quality_estimation_spec(slot.model),
+                    content_source_chars=len(user_payload),
+                )
             # 요청 발사 직전 선차감(+1)
             quota_store.record_critic_attempt_before_call(slot, now_utc=now_utc)
             try:
@@ -1104,6 +1154,8 @@ def _make_high_quality_critic_fn(
                     fallback_scope="none",
                     paid_fallback_route=None,
                 )
+                if receipts_sink is not None and slot.provider.lower() == "agy":
+                    critic_client = _ReceiptCapturingClient(critic_client, receipts_sink)
                 critic_client = _RouteEvidenceClient(critic_client, role="critic")
                 raw_fn = make_free_critic_fn(critic_client, prompts_dir=prompts_dir, max_attempts=1)
                 wrapped = _wrap_critic_fn_capturing_model_reported(
@@ -5090,7 +5142,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     subscription_group = parser.add_argument_group(
         "구독 모드(이 버전에서는 막혀 있음)",
-        "--mode subscription은 안내를 내고 종료 코드 1로 끝나며, 아래 옵션은 효과가 없습니다.",
+        "--mode subscription은 안내를 내고 종료 코드 1로 끝납니다(아래 옵션 무효). "
+        "단, 승인·시각·벤더·모델·편수·견적(단건 전용) 옵션은 --mode high_quality의 agy(Hydrogen·Helium) 경로에 필요합니다.",
     )
     subscription_group.add_argument(
         "--subscription-vendor",
@@ -5287,12 +5340,17 @@ def _run_high_quality_mode(
     quota_store: QuotaStore | None = None,
     now_utc: Any = None,
     input_fn: Callable[[str], str] | None = None,
+    snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    agy_cli_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> Path | None:
     """고품질 모드(Mode 1) 실행기.
 
     불변식:
     - 1-shot 단일 쓰기(`plan=False`, Flash 필터링 0, 전사 분할 0,
       `long_material` 마커 치환 0, 타 모델 쓰기 폴백 0).
+    - `writer` 또는 `critic_slots`에 허용된 `agy`(Hydrogen·Helium)가 포함되면
+      선차감·호출 전에 실시간 잔여량 조회(fail-closed)·예상치 출력·`D-19` 사용자 승인 검증을
+      거치며, `--subscription-estimate-only`는 호출 0회·쿼터 미차감으로 종료한다(exit 0).
     - 태평양 자정 기준 당일 20회 도달 시 호출 `0회` 정지 + 정확한 안내 문구 출력:
       승인 시 `None`을 반환해 호출자 `run()`이 일반품질 모드로 전환하고,
       미승인/비대화형 시 `HighQualityQuotaDeclinedError` (exit 4)를 발생시킨다.
@@ -5304,6 +5362,198 @@ def _run_high_quality_mode(
       `critic_status="exhausted_no_fallback"` 기록 및 사용자 화면 표시.
     """
     hq_cfg = load_high_quality_config(env_file=ENV_FILE)
+    agy_writer = hq_cfg.writer.provider.lower() == "agy"
+    agy_critic_models: list[str] = []
+    for slot in hq_cfg.critic_slots:
+        if slot.provider.lower() == "agy":
+            norm_cm = slot.model.strip().lower()
+            if norm_cm not in agy_critic_models:
+                agy_critic_models.append(norm_cm)
+    agy_models: list[str] = []
+    if agy_writer:
+        agy_models.append(hq_cfg.writer.model.strip().lower())
+    for norm_cm in agy_critic_models:
+        if norm_cm not in agy_models:
+            agy_models.append(norm_cm)
+    uses_agy = bool(agy_models)
+    if uses_agy:
+        for agy_model in agy_models:
+            if not is_high_quality_allowed_agy_route("agy", agy_model):
+                raise SubscriptionModelBlockedError(
+                    f"고품질 모드 미허용 agy 모델입니다: {agy_model!r}. 호출 0회로 중단합니다."
+                )
+            excluded, excl_reason = is_permanently_excluded_model("agy", agy_model)
+            if excluded:
+                raise SubscriptionModelBlockedError(excl_reason)
+
+    collection_status = assess_collection_status(data)
+    source_kind, content_source_text, transcript = build_note_source(
+        data, collection_status=collection_status
+    )
+    requested_source_kind = getattr(args, "source_kind", None)
+    if requested_source_kind is not None and requested_source_kind != source_kind:
+        raise NotePipeError(
+            f"--source-kind={requested_source_kind!r}가 입력 JSON의 실제 source_kind="
+            f"{source_kind!r}와 다릅니다."
+        )
+
+    prompts_dir = resolve_prompts_dir(source_kind)
+    one_shot_prompt = build_one_shot_synthesis_prompt(source_kind)
+
+    usage_before = None
+    primary_estimate: dict[str, Any] | None = None
+    approval: SubscriptionApproval | None = None
+    writer_agy_spec: SubscriptionModelSpec | None = None
+    if uses_agy:
+        source_utf8_bytes = len(transcript.encode("utf-8"))
+        # F2: 선차감·사용량 조회·호출 전에 조립 브리프 180,000 B 상한 검사(fail-closed)
+        if agy_writer:
+            writer_agy_spec = build_agy_high_quality_estimation_spec(hq_cfg.writer.model)
+            writer_brief = compose_subscription_brief_text(one_shot_prompt, transcript)
+            _assert_agy_hq_cli_brief_within_limit(
+                writer_brief,
+                stage="writer",
+                model=writer_agy_spec.dispatch_model,
+                source_text=transcript,
+                spec=writer_agy_spec,
+                content_source_chars=len(content_source_text),
+            )
+        if agy_critic_models:
+            critic_sys = load_prompt("harness/critic.md", prompts_dir=prompts_dir)
+            critic_min_brief = compose_subscription_brief_text(critic_sys, transcript)
+            for norm_cm in agy_critic_models:
+                critic_spec = build_agy_high_quality_estimation_spec(norm_cm)
+                _assert_agy_hq_cli_brief_within_limit(
+                    critic_min_brief,
+                    stage="critic",
+                    model=critic_spec.dispatch_model,
+                    source_text=transcript,
+                    spec=critic_spec,
+                    content_source_chars=len(content_source_text),
+                )
+
+        usage_before = fetch_subscription_vendor_usage(
+            "agy",
+            snapshot_fn=snapshot_fn,
+            agy_cli_fn=agy_cli_fn,
+        )
+        # F1: agy 검수 슬롯(분할 최대 4회 포함)을 사전 예상치와 사후 비교 기준에 정확히 반영
+        same_single_agy_model = (
+            agy_writer
+            and len(agy_critic_models) == 1
+            and agy_critic_models[0] == agy_models[0]
+        )
+        model_estimates: list[dict[str, Any]] = []
+        if agy_writer and writer_agy_spec is not None and not agy_critic_models:
+            est = estimate_subscription_run(
+                [len(transcript)],
+                spec=writer_agy_spec,
+                critic_policy="high_quality_flash",
+                usage_snapshot=usage_before,
+                source_bytes=[source_utf8_bytes],
+            )
+            print(format_subscription_estimate(est), file=sys.stderr)
+            primary_estimate = est
+            model_estimates.append(est)
+        elif same_single_agy_model and writer_agy_spec is not None:
+            est = estimate_subscription_run(
+                [len(transcript)],
+                spec=writer_agy_spec,
+                critic_policy="same_vendor",
+                usage_snapshot=usage_before,
+                source_bytes=[source_utf8_bytes],
+            )
+            print(format_subscription_estimate(est), file=sys.stderr)
+            primary_estimate = est
+            model_estimates.append(est)
+        else:
+            if agy_writer and writer_agy_spec is not None:
+                w_est = estimate_subscription_run(
+                    [len(transcript)],
+                    spec=writer_agy_spec,
+                    critic_policy="high_quality_flash",
+                    usage_snapshot=usage_before,
+                    source_bytes=[source_utf8_bytes],
+                    include_writer=True,
+                )
+                print(format_subscription_estimate(w_est), file=sys.stderr)
+                model_estimates.append(w_est)
+            critic_ests: list[dict[str, Any]] = []
+            for norm_cm in agy_critic_models:
+                c_spec = build_agy_high_quality_estimation_spec(norm_cm)
+                c_est = estimate_subscription_run(
+                    [len(transcript)],
+                    spec=c_spec,
+                    critic_policy="same_vendor",
+                    usage_snapshot=usage_before,
+                    source_bytes=[source_utf8_bytes],
+                    include_writer=False,
+                )
+                print(
+                    f"[고품질 검수 슬롯 agy 모델 예상치: {c_spec.dispatch_model}]",
+                    file=sys.stderr,
+                )
+                print(format_subscription_estimate(c_est), file=sys.stderr)
+                critic_ests.append(c_est)
+                model_estimates.append(c_est)
+            if not agy_writer and critic_ests:
+                primary_estimate = critic_ests[0]
+            else:
+                # writer(1회) + 순차 폴백 대표 첫 agy critic 슬롯 합산 기준
+                rep_parts = [model_estimates[0], *([critic_ests[0]] if critic_ests else [])]
+                sum_in = sum(int(p["input_tokens"]) for p in rep_parts)
+                sum_out = sum(int(p["output_tokens"]) for p in rep_parts)
+                sum_drop = round(sum(float(p["weekly_quota_drop_pct"]) for p in rep_parts), 2)
+                sum_sec = round(sum(float(p["elapsed_seconds"]) for p in rep_parts), 1)
+                sum_wc = sum(int(p["writer_calls_per_note"]) for p in rep_parts)
+                sum_cc = sum(int(p["critic_calls_per_note"]) for p in rep_parts)
+                primary_estimate = {
+                    **rep_parts[0],
+                    "input_tokens": sum_in,
+                    "output_tokens": sum_out,
+                    "weekly_quota_drop_pct": sum_drop,
+                    "elapsed_seconds": sum_sec,
+                    "writer_calls_per_note": sum_wc,
+                    "critic_calls_per_note": sum_cc,
+                    "per_model_estimates": model_estimates,
+                }
+                print(
+                    f"[고품질 agy 합산 예상치] 입력 {sum_in:,} / 출력 {sum_out:,} / "
+                    f"주간 -{sum_drop:.2f}%p / 소요 약 {sum_sec:.1f}초 "
+                    f"(쓰기 {sum_wc}회, 검수 최대 {sum_cc}회)",
+                    file=sys.stderr,
+                )
+
+        if bool(getattr(args, "subscription_estimate_only", False)):
+            raise SubscriptionEstimateOnlyNotice(
+                "고품질 모드 agy 사전 예상치 출력 완료(호출 0회)."
+            )
+        raw_max_notes = getattr(args, "subscription_max_notes", None)
+        resolved_max_notes = 1 if raw_max_notes is None else int(raw_max_notes)
+        agy_specs = [build_agy_high_quality_estimation_spec(m) for m in agy_models]
+        for idx_spec, agy_spec in enumerate(agy_specs):
+            checked_approval = validate_subscription_approval(
+                spec=agy_spec,
+                approval_text=getattr(args, "subscription_approval_text", None),
+                approved_at=getattr(args, "subscription_approved_at", None),
+                approved_vendor=getattr(args, "subscription_approved_vendor", None),
+                approved_model=getattr(args, "subscription_approved_model", None),
+                max_notes=resolved_max_notes,
+                requested_notes=1,
+                critic_policy="high_quality_flash",
+            )
+            if idx_spec == 0:
+                approval = SubscriptionApproval(
+                    approved=checked_approval.approved,
+                    vendor=checked_approval.vendor,
+                    model=checked_approval.model,
+                    max_notes=checked_approval.max_notes,
+                    approval_text=checked_approval.approval_text,
+                    approved_at=checked_approval.approved_at,
+                    critic_policy=checked_approval.critic_policy,
+                    models=tuple(agy_models),
+                )
+
     store = quota_store or QuotaStore()
     writer_available, used_count = store.can_use_writer(
         hq_cfg.writer.route_key,
@@ -5318,22 +5568,9 @@ def _run_high_quality_mode(
             f"{HIGH_QUALITY_EXHAUSTED_PROMPT} (당일 사용량 {used_count}/{hq_cfg.writer_daily_limit}, 미승인/비대화형 정지)"
         )
 
-    collection_status = assess_collection_status(data)
-    source_kind, content_source_text, transcript = build_note_source(
-        data, collection_status=collection_status
-    )
-    requested_source_kind = getattr(args, "source_kind", None)
-    if requested_source_kind is not None and requested_source_kind != source_kind:
-        raise NotePipeError(
-            f"--source-kind={requested_source_kind!r}가 입력 JSON의 실제 source_kind="
-            f"{source_kind!r}와 다릅니다."
-        )
-
     output_path = resolve_output_path(
         args, provider=hq_cfg.writer.provider, model=hq_cfg.writer.model
     )
-    prompts_dir = resolve_prompts_dir(source_kind)
-    one_shot_prompt = build_one_shot_synthesis_prompt(source_kind)
 
     # 쓰기 호출 직전 선차감(+1) — 호출 실패·타임아웃도 일일 실제 요청으로 계수
     try:
@@ -5348,12 +5585,15 @@ def _run_high_quality_mode(
             return None
         raise HighQualityQuotaDeclinedError(str(exc)) from exc
 
-    writer_client = build_harness_client(
+    receipts_sink: list[dict[str, Any]] = []
+    writer_client: Any = build_harness_client(
         provider=hq_cfg.writer.provider,
         model=hq_cfg.writer.model,
         fallback_scope="none",
         paid_fallback_route=None,
     )
+    if uses_agy and hq_cfg.writer.provider.lower() == "agy":
+        writer_client = _ReceiptCapturingClient(writer_client, receipts_sink)
     writer_client = _RouteEvidenceClient(writer_client, role="writer")
 
     model_reported_sink: list[str] = []
@@ -5363,8 +5603,26 @@ def _run_high_quality_mode(
     critic_route_sink: list[dict[str, Any]] = []
     critic_state: dict[str, Any] = {"status": "completed", "reason": None, "slot_reasons": []}
 
+    base_hq_gen_fn = make_generate_fn(writer_client)
+    if agy_writer and writer_agy_spec is not None:
+        def _guarded_agy_hq_gen_fn(user_message: str, *, system_prompt: str) -> dict:
+            # 1차 writer 및 조건부 1회 repair 모두 발송 직전 180,000 B 안전 상한 검사(fail-closed)
+            assembled = compose_subscription_brief_text(system_prompt, user_message)
+            _assert_agy_hq_cli_brief_within_limit(
+                assembled,
+                stage="writer/repair",
+                model=writer_agy_spec.dispatch_model,
+                source_text=transcript,
+                spec=writer_agy_spec,
+                content_source_chars=len(content_source_text),
+            )
+            return base_hq_gen_fn(user_message, system_prompt=system_prompt)
+        active_hq_gen_fn: Callable[..., dict] = _guarded_agy_hq_gen_fn
+    else:
+        active_hq_gen_fn = base_hq_gen_fn
+
     generate_fn = _wrap_generate_fn_capturing_model_reported(
-        make_generate_fn(writer_client),
+        active_hq_gen_fn,
         model_reported_sink,
         generation_route_sink,
         role_reported_sink=writer_reported_sink,
@@ -5378,6 +5636,7 @@ def _run_high_quality_mode(
         critic_reported_sink=critic_reported_sink,
         model_reported_sink=model_reported_sink,
         now_utc=now_utc,
+        receipts_sink=receipts_sink if uses_agy else None,
     )
 
     timeline_source = extract_transcript(data) if source_kind == "transcript" else None
@@ -5410,6 +5669,41 @@ def _run_high_quality_mode(
             return False
         return True
 
+    # agy writer 수리는 허가·크기 가드·차감·한도 소진(수리 생략·초안 보존)을 한 곳에 통합(N6).
+    repair_can_run_fn: Callable[[list[Any], list[dict[str, Any]]], bool] | None = _try_reserve_repair_quota
+    repair_generate_fn: Callable[..., dict] | None = None
+    if agy_writer and writer_agy_spec is not None:
+        repair_can_run_fn = None
+
+        def _guarded_agy_hq_repair_fn(user_message: str, *, system_prompt: str) -> dict:
+            if critic_state.get("status") == "exhausted_no_fallback":
+                raise RepairSkippedError("exhausted_no_fallback")
+            assembled = compose_subscription_brief_text(system_prompt, user_message)
+            _assert_agy_hq_cli_brief_within_limit(
+                assembled,
+                stage="writer/repair",
+                model=writer_agy_spec.dispatch_model,
+                source_text=transcript,
+                spec=writer_agy_spec,
+                content_source_chars=len(content_source_text),
+            )
+            try:
+                store.record_writer_attempt_before_call(
+                    hq_cfg.writer.route_key,
+                    daily_limit=hq_cfg.writer_daily_limit,
+                    now_utc=now_utc,
+                )
+            except HighQualityQuotaExhaustedError as exc:
+                raise RepairSkippedError("quota_exhausted") from exc
+            return base_hq_gen_fn(user_message, system_prompt=system_prompt)
+
+        repair_generate_fn = _wrap_generate_fn_capturing_model_reported(
+            _guarded_agy_hq_repair_fn,
+            model_reported_sink,
+            generation_route_sink,
+            role_reported_sink=writer_reported_sink,
+        )
+
     started_at = time.monotonic()
     try:
         result = run_harness(
@@ -5428,7 +5722,8 @@ def _run_high_quality_mode(
             enumeration_source_text=enumeration_source_text,
             enable_grounded_critic_filter=True,
             enable_long_doc_split_critic=True,
-            can_run_repair_fn=_try_reserve_repair_quota,
+            can_run_repair_fn=repair_can_run_fn,
+            repair_generate_fn=repair_generate_fn,
         )
     except TruncationSuspectedError as exc:
         raise TruncatedNoteError(f"하네스 패스 실행 실패(truncated): {exc}") from exc
@@ -5505,6 +5800,26 @@ def _run_high_quality_mode(
         critic_status = "completed"
         critic_disposition = "grounded_filter_clean"
 
+    comparison: dict[str, Any] | None = None
+    if uses_agy and usage_before is not None and primary_estimate is not None:
+        try:
+            usage_after = fetch_subscription_vendor_usage(
+                "agy",
+                snapshot_fn=snapshot_fn,
+                agy_cli_fn=agy_cli_fn,
+            )
+        except SubscriptionUsageUnavailableError:
+            usage_after = None
+        comparison = build_usage_comparison(
+            estimate=primary_estimate,
+            usage_before=usage_before,
+            usage_after=usage_after,
+            elapsed_seconds=elapsed_seconds,
+            receipts=receipts_sink,
+            vendor="agy",
+        )
+        print(format_usage_comparison(comparison), file=sys.stderr)
+
     transcript_label = collection_status.header_values["transcript_label"]
     collection_status_surfaced = (
         "source+header" if transcript != content_source_text else "header-only"
@@ -5526,7 +5841,7 @@ def _run_high_quality_mode(
         generator_route="high-quality-1shot",
         source_char_count=len(content_source_text),
         arbiter_source="none",
-        paid_fallback_policy="disabled",
+        paid_fallback_policy="explicit_high_quality_agy_approved" if uses_agy else "disabled",
         paid_fallback_used=False,
         collection_status_headers=collection_status.header_values,
         collection_status_surfaced=collection_status_surfaced,
@@ -5537,6 +5852,8 @@ def _run_high_quality_mode(
         report_only_findings=report_only_findings,
         repaired_findings=repaired_findings,
         critic_exhausted_reason=exhausted_reason,
+        subscription_approval=approval.to_dict() if approval is not None else None,
+        usage_comparison=comparison,
     )
 
     if args.vault and output_path.exists():
@@ -5641,7 +5958,7 @@ def _run_subscription_mode(
         agy_cli_fn=agy_cli_fn,
     )
 
-    # 5. 실행 전 예상치 산출 및 제시(쓰기+검수 합산 기준, >150KB 분할 검수 최대 3회 반영)
+    # 5. 실행 전 예상치 산출 및 제시(쓰기+검수 합산 기준, >100KB 분할 검수 최대 4회 반영)
     estimate = estimate_subscription_run(
         [len(transcript)],
         spec=spec,

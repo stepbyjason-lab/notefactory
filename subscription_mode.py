@@ -41,7 +41,12 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from free_llm import ProviderCallError
+from free_llm import (
+    PERMANENTLY_EXCLUDED_MODEL_TOKENS,
+    ProviderCallError,
+    is_high_quality_allowed_agy_route,
+)
+from note_harness import LONG_DOC_SPLIT_MIN_SOURCE_BYTES, LONG_NOTE_SPLIT_MIN_SOURCE_BYTES
 
 AG_CASCADE_THRESHOLD_BYTES = 180_000
 AG_SOURCE_MAX_UTF8_BYTES = AG_CASCADE_THRESHOLD_BYTES  # 하위 참조 호환 상수
@@ -62,8 +67,8 @@ _DEFAULT_VENDOR_CONTEXT_LIMITS: dict[str, tuple[int, int]] = {
     "claude": (CLAUDE_HAIKU_CONTEXT_LIMIT_TOKENS, CLAUDE_CONTEXT_RESERVE_TOKENS),
 }
 CLAUDE_USAGE_CACHE_TTL_SECONDS = 6 * 3600
-LONG_DOC_SPLIT_CRITIC_MIN_SOURCE_BYTES = 150_000
-LONG_DOC_SPLIT_CRITIC_MAX_SLICES = 3
+LONG_DOC_SPLIT_CRITIC_MIN_SOURCE_BYTES = LONG_DOC_SPLIT_MIN_SOURCE_BYTES
+LONG_DOC_SPLIT_CRITIC_MAX_SLICES = 4
 
 _AG_RPC_GET_USER_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
 _AG_RPC_CREATE_CONVERSATION = "/product.v1.ConversationService/CreateConversation"
@@ -76,19 +81,9 @@ DEFAULT_SUBSCRIPTION_CRITIC_POLICY = "same_vendor"
 DEFAULT_SUBSCRIPTION_VENDOR = "agy"
 DEFAULT_SUBSCRIPTION_MODEL = "gemini-4-hydrogen"
 
-# 영구 하드 차단 벤더·모델 키워드(환경변수로 절대 우회 불가).
+# 영구 하드 차단 벤더·모델 키워드(환경변수로 절대 우회 불가, free_llm 단일 정본 공유).
 _PERMANENTLY_EXCLUDED_VENDORS: frozenset[str] = frozenset()
-_PERMANENTLY_EXCLUDED_MODEL_TOKENS = (
-    "sonnet",
-    "opus",
-    "fable",
-    "terra",
-    "sol",
-    "carbon",
-    "neon",
-    "ultra",
-    "pro",
-)
+_PERMANENTLY_EXCLUDED_MODEL_TOKENS = PERMANENTLY_EXCLUDED_MODEL_TOKENS
 
 # 모델 별칭 정규화 맵
 _VENDOR_ALIASES = {
@@ -406,6 +401,42 @@ def resolve_subscription_model(
             "시험 E 판정 및 설정 토글 활성화 전에는 호출할 수 없습니다."
         )
     return replace(spec, enabled=True, status="ENABLED")
+
+
+def build_agy_high_quality_estimation_spec(model: str) -> SubscriptionModelSpec:
+    """고품질 모드에서 허용된 agy(Hydrogen·Helium) 모델의 읽기 전용 예상치·승인 검증 명세를 반환한다.
+
+    `SUBSCRIPTION_MODEL_REGISTRY`와 `SUBSCRIPTION_MODE_LOCKED`는 변경하지 않으며,
+    Helium 실측 추정 계수가 확보되기 전까지 Hydrogen 추정 계수를 임시 준용함을 `notes`에 명시한다.
+    """
+    norm_model = (model or "").strip().lower()
+    if not is_high_quality_allowed_agy_route("agy", norm_model):
+        raise SubscriptionModelBlockedError(
+            f"고품질 모드 미허용 agy 모델입니다: {model!r}. "
+            "effort 접미사가 포함된 Hydrogen·Helium 모델만 허용됩니다."
+        )
+    excluded, reason = is_permanently_excluded_model("agy", norm_model)
+    if excluded:
+        raise SubscriptionModelBlockedError(reason)
+    family_note = (
+        "고품질 모드 Helium 추정 계수(실측 전 Hydrogen 추정 계수 임시 준용)"
+        if "helium" in norm_model
+        else "고품질 모드 Hydrogen 추정 계수"
+    )
+    return SubscriptionModelSpec(
+        key=f"agy:{norm_model}",
+        vendor="agy",
+        model_id=norm_model,
+        dispatch_model=norm_model,
+        dispatch_effort=None,
+        status="ENABLED",
+        enabled=True,
+        estimation=_AGY_HYDROGEN_ESTIMATION,
+        critic_model=norm_model,
+        notes=family_note,
+        context_limit_tokens=AG_HYDROGEN_CONTEXT_LIMIT_TOKENS,
+        context_reserve_tokens=AG_CONTEXT_RESERVE_TOKENS,
+    )
 
 
 def compose_subscription_brief_text(system_prompt: str | None, user_prompt: str) -> str:
@@ -1310,8 +1341,9 @@ def estimate_single_note(
     *,
     critic_policy: str = DEFAULT_SUBSCRIPTION_CRITIC_POLICY,
     source_bytes: int | None = None,
+    include_writer: bool = True,
 ) -> dict[str, Any]:
-    """노트 1편의 쓰기+검수 합산 예상 토큰·주간 감소(%p)·소요 시간을 산출한다."""
+    """노트 1편의 쓰기+검수(또는 검수 전용) 예상 토큰·주간 감소(%p)·소요 시간을 산출한다."""
     if critic_policy not in VALID_SUBSCRIPTION_CRITIC_POLICIES:
         raise SubscriptionModeError(f"알 수 없는 구독 검수 정책입니다: {critic_policy!r}")
     chars = max(0, int(source_chars))
@@ -1322,7 +1354,12 @@ def estimate_single_note(
     base_writer_out = min(prof.out_cap, int(math.ceil(prof.out_base + prof.out_per_char * chars)))
     base_writer_sec = prof.sec_base + prof.sec_per_char * chars + prof.dispatch_overhead_sec
 
-    if spec.key == "codex:gpt-6-luna":
+    if not include_writer:
+        writer_calls_per_note = 0
+        writer_in = 0
+        writer_out = 0
+        writer_sec = 0.0
+    elif spec.key == "codex:gpt-6-luna":
         # M5+M6 2회 쓰기 호출(Call 1 초안 + Call 2 원문 대조 교정) 합산 반영
         writer_calls_per_note = 2
         writer_in = int(math.ceil(base_writer_in * 2.15))
@@ -1339,19 +1376,30 @@ def estimate_single_note(
     critic_out = 0
     critic_sec = 0.0
     if critic_policy == "same_vendor":
-        # note_harness.py:2939-2945 기준: source_bytes > 150 KB이면 최대 3슬라이스 분할 검수 반영
-        critic_calls_per_note = (
-            LONG_DOC_SPLIT_CRITIC_MAX_SLICES
-            if effective_bytes > LONG_DOC_SPLIT_CRITIC_MIN_SOURCE_BYTES
-            else 1
-        )
+        # note_harness.LONG_NOTE_SPLIT_MIN_SOURCE_BYTES 기준:
+        # >100KB && 노트 >=14,000자는 최대 4회(long_note_4slice) 분할되므로,
+        # 사전 예상치는 노트 길이 예측에 기대지 않고 >100KB=최대 4회로 보수적 상한을 맞춘다.
+        # <=100KB는 agy=2회(장문 14k+ long_note_2slice 대응), 타 벤더=1회(기존 호환).
+        if spec.vendor == "agy":
+            critic_calls_per_note = (
+                LONG_DOC_SPLIT_CRITIC_MAX_SLICES
+                if effective_bytes > LONG_NOTE_SPLIT_MIN_SOURCE_BYTES
+                else 2
+            )
+        else:
+            critic_calls_per_note = (
+                LONG_DOC_SPLIT_CRITIC_MAX_SLICES
+                if effective_bytes > LONG_NOTE_SPLIT_MIN_SOURCE_BYTES
+                else 1
+            )
+        estimated_note_chars = int(round(base_writer_out * 1.4))
         if critic_calls_per_note == 1:
-            critic_chars = chars + int(base_writer_out * 1.4) + 2_500
+            critic_chars = chars + estimated_note_chars + 2_500
             critic_in = int(math.ceil(prof.in_base + prof.in_per_char * critic_chars))
             critic_out = min(4_000, int(math.ceil(500.0 + 0.02 * chars)))
             critic_sec = round(prof.sec_base * 0.6 + prof.sec_per_char * chars * 0.5 + prof.dispatch_overhead_sec, 1)
         else:
-            slice_note_chars = int(math.ceil((base_writer_out * 1.4) / critic_calls_per_note))
+            slice_note_chars = int(math.ceil(estimated_note_chars / critic_calls_per_note))
             per_slice_chars = chars + slice_note_chars + 2_500
             per_slice_in = int(math.ceil(prof.in_base + prof.in_per_char * per_slice_chars))
             per_slice_out = min(4_000, int(math.ceil(500.0 + 0.02 * chars)))
@@ -1366,12 +1414,12 @@ def estimate_single_note(
     weekly_drop_pct = round((weighted_tokens / 100_000.0) * prof.weekly_pct_per_100k_weighted, 2)
     total_sec = round(writer_sec + critic_sec, 1)
 
-    # AG Hydrogen 구독 경로에서 Stage 2 조건부 1회 수리 발생 시의 최대 추가 상한을 별도 병기
+    # AG Hydrogen(및 고품질 허용 agy 모델) 경로에서 Stage 2 조건부 1회 수리 발생 시의 최대 추가 상한을 별도 병기
     # (기존 agy:gemini-4-hydrogen 반환 키·수치는 그대로 보존).
     conditional_repair_in = 0
     conditional_repair_out = 0
     conditional_repair_drop = 0.0
-    if spec.key == "agy:gemini-4-hydrogen" and critic_policy != "none":
+    if include_writer and spec.vendor == "agy" and critic_policy != "none":
         repair_chars = chars + int(base_writer_out * 1.4) + 1_500
         conditional_repair_in = int(math.ceil(prof.in_base + prof.in_per_char * repair_chars))
         conditional_repair_out = base_writer_out
@@ -1408,6 +1456,7 @@ def estimate_subscription_run(
     critic_policy: str = DEFAULT_SUBSCRIPTION_CRITIC_POLICY,
     usage_snapshot: VendorUsageSnapshot,
     source_bytes: Sequence[int] | int | None = None,
+    include_writer: bool = True,
 ) -> dict[str, Any]:
     """단건 또는 일괄 구독 실행 전 사전 예상치 요약(편당 + 합계 + 실시간 잔여량)을 생성한다."""
     if not source_chars_list:
@@ -1423,7 +1472,13 @@ def estimate_subscription_run(
                 f"source_bytes 길이({len(bytes_list)})가 source_chars_list 길이({len(source_chars_list)})와 다릅니다."
             )
     per_note = [
-        estimate_single_note(chars, spec, critic_policy=critic_policy, source_bytes=sb)
+        estimate_single_note(
+            chars,
+            spec,
+            critic_policy=critic_policy,
+            source_bytes=sb,
+            include_writer=include_writer,
+        )
         for chars, sb in zip(source_chars_list, bytes_list)
     ]
     total_in = sum(item["input_tokens"] for item in per_note)
@@ -1487,9 +1542,10 @@ def format_subscription_estimate(estimate: Mapping[str, Any]) -> str:
         weekly_str = f"주간 {unmeasured_label}"
     drop = float(estimate["weekly_quota_drop_pct"])
     drop_note = " (벤더 표시 해상도 0.1%p 미만 가능)" if drop < 0.1 else ""
-    writer_calls = int(estimate.get("writer_calls_per_note", 1) or 1)
+    raw_wc = estimate.get("writer_calls_per_note")
+    writer_calls = 1 if raw_wc is None else int(raw_wc)
     critic_calls = int(estimate.get("critic_calls_per_note", 0) or 0)
-    basis_parts = ["쓰기+검수 합산 기준"]
+    basis_parts = ["검수 전용 기준" if writer_calls == 0 else "쓰기+검수 합산 기준"]
     if writer_calls == 2:
         basis_parts.append("M5+M6 2회 쓰기 호출 포함")
     if critic_calls > 1:
@@ -1526,9 +1582,10 @@ class SubscriptionApproval:
     approval_text: str
     approved_at: str
     critic_policy: str
+    models: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "approved": self.approved,
             "vendor": self.vendor,
             "model": self.model,
@@ -1537,6 +1594,9 @@ class SubscriptionApproval:
             "approved_at": self.approved_at,
             "critic_policy": self.critic_policy,
         }
+        if self.models:
+            payload["models"] = list(self.models)
+        return payload
 
 
 def validate_subscription_approval(

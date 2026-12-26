@@ -159,11 +159,41 @@ _FALLBACK_ACTORS = frozenset({"vendor", "user"})
 #: effort를 codex에만 실어 보내므로, NoteFactory는 벤더 구분 없이 CLI 경로로
 #: 호출하고 `model@effort` 표기를 그대로 분해해 넘긴다.
 SUBSCRIPTION_VENDORS = frozenset({"codex", "agy", "claude", "grok"})
+#: 고품질 설정 등에서 구독 벤더 우회로 쓰일 수 있는 별칭.
+SUBSCRIPTION_VENDOR_ALIASES = frozenset({"antigravity"})
+#: 전 벤더 중간·상위 모델 영구 하드 차단 토큰(단일 정본 — subscription_mode 공용).
+PERMANENTLY_EXCLUDED_MODEL_TOKENS = (
+    "sonnet",
+    "opus",
+    "fable",
+    "terra",
+    "sol",
+    "carbon",
+    "neon",
+    "ultra",
+    "pro",
+)
 #: `--effort` 인자를 받는 벤더. agy는 dispatch CLI가 이 인자를 거부하고,
-#: effort를 모델 슬러그에 붙여 쓴다(`gemini-3.8-flash-high`).
+#: effort를 모델 슬러그에 붙여 쓴다.
 _EFFORT_CAPABLE_VENDORS = frozenset({"codex", "claude", "grok"})
 #: effort를 모델 슬러그 접미사로 받는 벤더.
 _EFFORT_IN_MODEL_SLUG_VENDORS = frozenset({"agy"})
+#: agy 실측 effort 접미사 패턴(이중 접미사 부착 방지용).
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$")
+#: 고품질 모드에서 허용되는 agy 모델 슬러그 패턴(버전 숫자 비하드코딩, effort 접미사 필수).
+_HIGH_QUALITY_AGY_ALLOWED_MODEL_RE = re.compile(
+    r"^gemini-(?:\d+-hydrogen|helium)-(?:low|medium|high|xhigh)$"
+)
+
+
+def is_high_quality_allowed_agy_route(provider: str, model: str) -> bool:
+    """고품질 모드에서 허용되는 agy 구독 경로(Hydrogen·Helium, effort 접미사 필수)인지 판정한다."""
+    if (provider or "").strip().lower() != "agy":
+        return False
+    norm_model = (model or "").strip().lower()
+    if not _HIGH_QUALITY_AGY_ALLOWED_MODEL_RE.fullmatch(norm_model):
+        return False
+    return not any(token in norm_model for token in PERMANENTLY_EXCLUDED_MODEL_TOKENS)
 #: effort를 명시하지 않은 구독형 writer 호출의 기본값.
 #:
 #: docs/04의 "high 필수"(round-25·27)는 **critic/arbiter 역할** 실측이다 —
@@ -531,7 +561,16 @@ def _call_subscription_dispatcher(
             f"second-opinion 디스패처를 찾을 수 없다: {dispatch}. SECOND_OPINION_DISPATCH로 지정하라."
         )
     model, effort = split_model_effort(config.model)
-    if effort is None and config.name in (_EFFORT_CAPABLE_VENDORS | _EFFORT_IN_MODEL_SLUG_VENDORS):
+    has_agy_effort_tail = (
+        config.name in _EFFORT_IN_MODEL_SLUG_VENDORS
+        and effort is None
+        and bool(_AGY_EFFORT_SUFFIX_RE.search(model.strip().lower()))
+    )
+    if (
+        effort is None
+        and not has_agy_effort_tail
+        and config.name in (_EFFORT_CAPABLE_VENDORS | _EFFORT_IN_MODEL_SLUG_VENDORS)
+    ):
         effort = DEFAULT_SUBSCRIPTION_EFFORT
     if config.name in _EFFORT_IN_MODEL_SLUG_VENDORS and effort is not None:
         # agy 카탈로그는 effort까지 포함한 슬러그 하나로 모델을 고른다.
@@ -548,6 +587,7 @@ def _call_subscription_dispatcher(
         brief_path.write_text(
             "<system>\n" + (system_prompt or "") + "\n</system>\n\n<user>\n" + prompt + "\n</user>\n",
             encoding="utf-8",
+            newline="\n",
         )
         command = [
             "node", dispatch,

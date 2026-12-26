@@ -216,7 +216,7 @@ _SOURCE_NUMBERED_ITEM_RE = re.compile(
     r"(?m)^\s*(?:#{1,6}\s*)?(?P<number>\d+)[.)]\s+(?P<body>\S.+)$"
 )
 _NOTE_NUMBERED_ITEM_RE = re.compile(
-    r"(?m)^\s*(?:#{1,6}\s*)?(?P<number>\d+)[.)]\s+(?P<body>\S.+)$"
+    r"(?m)^\s*(?:#{1,6}\s*|[-*+]\s+)?(?P<number>\d+)[.)]\s+(?P<body>\S.+)$"
 )
 _SOURCE_NUMBERED_MIN_ITEMS = 2
 
@@ -985,6 +985,7 @@ GATE_FINDING_TIER: dict[str, str] = {
     "source_enumeration": "retry",
     "ocr_ui_dump": "retry",
     "post_repair_residual": "retry",
+    "post_repair_residual_suspect": "flag",
     "uncertain_ts": "flag",
     "ts_unparseable_removed": "flag",
     "ts_normalized": "flag",
