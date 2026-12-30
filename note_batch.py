@@ -1,9 +1,6 @@
 """note_batch.py — sipher fetch → note_pipe.py 배치 실행 러너.
 
-계약: `.handoff/rounds/round-06-batch-calibration-contract.md` §3(T1) ·
-§4(T2).
-
-경계(오케스트레이터 제3 레포 금지, docs/00-overview.md §2와 동일 원칙):
+경계(제3 저장소 직접 import 금지):
 이 모듈은 `sipher`를 import하지 않는다. fetch는 외부 command(기본
 `python -m core fetch {url} --json --with-transcript`, `--fetch-cmd`로
 오버라이드 가능)를 subprocess로 실행해 stdout의 8-key JSON만 소비한다.
@@ -17,7 +14,7 @@
   작업 디렉터리), manifest 기록, retry(제한된 대상만), vault 안전장치
   (`--commit-vault`+`--max-vault-writes`+dry-run).
 
-## 항목 결과 분류(계약 §3, 수렴 iter1 P0-1)
+## 항목 결과 분류
 
 `note_pipe.py`의 실측 exit 시맨틱은 `verified=False`와 hard failure를
 모두 exit 1로 합류시킨다(`UnverifiedNoteError`⊂`NotePipeError`→
@@ -64,14 +61,11 @@ deterministic gate failure, truncation suspected, malformed 8-key JSON —
   쓰지 않는다(이 플래그가 있어도 `--max-vault-writes` cap은 우회 불가).
 
 `--max-vault-writes` 캡은 이 배치 계층이 강제한다(note_pipe의 TOCTOU
-방어는 건수 개념이 없는 per-invocation 덮어쓰기 방지일 뿐이다, 수렴 iter1
-P1-4). 캡 검사는 각 항목의 실볼트 subprocess 기동 **직전**에 수행하고,
+방어는 건수 개념이 없는 per-invocation 덮어쓰기 방지일 뿐이다). 캡 검사는 각 항목의 실볼트 subprocess 기동 **직전**에 수행하고,
 카운터는 **확인된 신규 파일 실쓰기 성공 시에만** 증가한다(fetch/pipe hard
 failure는 증가시키지 않되, retry로 인한 실쓰기 성공은 증가시킨다).
 
-⚠️ 실볼트(`D:\\SecondBrain\\0-inbox`) 쓰기는 lens/reviewer/subagent가 직접
-수행하지 않는다 — orchestrator가 사용자 승인 범위 안에서만 수행한다
-(docs/06-deploy.md §7, controls).
+⚠️ 실볼트 쓰기는 사용자가 명시적으로 `--vault --commit-vault`와 환경변수를 지정한 경우에만 수행한다.
 """
 
 from __future__ import annotations
@@ -97,6 +91,8 @@ from note_pipe import (  # noqa: E402
     EXIT_CODE_HIGH_QUALITY_QUOTA_EXHAUSTED,
     EXIT_CODE_RECOLLECT_REQUIRED,
     NotePipeError,
+    VAULT_INBOX_ENV_KEY,
+    VAULT_ROOT_ENV_KEY,
     VaultNameError,
     _VALID_GENERATION_MODES,
     append_recollect_entry,
@@ -110,14 +106,19 @@ from note_quota import (  # noqa: E402
     HIGH_QUALITY_EXHAUSTED_PROMPT,
     HighQualityConfigError,
     load_high_quality_config,
+    load_high_quality_critic_slots,
     raw_high_quality_env_has_subscription_route,
+    resolve_repair_strategy,
 )
 from note_run_record import (  # noqa: E402
     RunRecordError,
+    VaultConfigError,
     find_verified_run_record_or_none,
     load_and_verify_run_record,
     rebind_run_record,
+    resolve_env_file,
     resolve_run_record_path,
+    resolve_vault_paths,
 )
 from subscription_mode import (  # noqa: E402
     DEFAULT_SUBSCRIPTION_CRITIC_POLICY,
@@ -129,15 +130,41 @@ from subscription_mode import (  # noqa: E402
     SubscriptionModeError,
     build_agy_high_quality_estimation_spec,
     require_subscription_mode_unlocked,
+    resolve_effective_subscription_critic_policy,
     resolve_subscription_model,
     validate_subscription_approval,
 )
 
 logger = logging.getLogger(__name__)
 
-#: note_pipe.py의 --vault 고정 인박스와 동일 상수(계약 §4 — 배치도 같은
-#: 실볼트 경로를 참조해야 preview 경로가 실제 쓰기 경로와 일치한다).
-DEFAULT_VAULT_INBOX = Path(r"D:\SecondBrain\0-inbox")
+#: 테스트에서 monkeypatch할 수 있는 선택적 볼트 인박스 오버라이드(기본 미지정).
+#: 운영 시에는 환경변수 또는 `.env.local`의 `NOTEFACTORY_VAULT_INBOX`(또는 `NOTEFACTORY_VAULT_ROOT`)를 사용한다.
+DEFAULT_VAULT_INBOX: Path | None = None
+
+
+def _resolve_vault_inbox(
+    *,
+    env_file: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    if DEFAULT_VAULT_INBOX is not None:
+        return DEFAULT_VAULT_INBOX
+    target_env = env_file if env_file is not None else _active_env_file()
+    try:
+        paths = resolve_vault_paths(env_file=target_env, environ=environ)
+    except VaultConfigError as exc:
+        raise BatchConfigError(str(exc)) from exc
+    return paths.vault_inbox if paths is not None else None
+
+
+def _require_vault_inbox() -> Path:
+    vault_inbox = _resolve_vault_inbox()
+    if vault_inbox is None:
+        raise BatchConfigError(
+            "--vault를 사용하려면 환경변수 또는 .env.local에 "
+            f"{VAULT_INBOX_ENV_KEY}(또는 {VAULT_ROOT_ENV_KEY})를 지정하세요."
+        )
+    return vault_inbox
 
 #: 기본 fetch command 템플릿(계약 §3) — {url} 자리에 항목 URL이 들어간다.
 DEFAULT_FETCH_CMD_TEMPLATE = ["python", "-m", "core", "fetch", "{url}", "--json", "--with-transcript"]
@@ -157,6 +184,14 @@ DEFAULT_RETRY_COUNT = 1
 DEFAULT_MAX_VAULT_WRITES = 1
 
 _NOTE_PIPE_SCRIPT = REPO_ROOT / "note_pipe.py"
+_DEFAULT_ENV_FILE = REPO_ROOT / ".env.local"
+
+
+def _active_env_file() -> Path:
+    """테스트 monkeypatch된 ENV_FILE을 존중하면서 영속 NOTEFACTORY_HOME 폴백을 적용한다."""
+    if ENV_FILE != _DEFAULT_ENV_FILE:
+        return ENV_FILE
+    return resolve_env_file(REPO_ROOT)
 
 _VERIFIED_HEADER_RE = re.compile(r"^verified:\s*(True|False)\s*$", re.MULTILINE)
 
@@ -200,14 +235,13 @@ class QueueItem:
     source_kind: str | None = None
 
 
-#: round-07 G5 리뷰 [P0] 수정(계약 [수렴 fold F-P1-2] 강제화): 이번 라운드에
-#: 신규 추가된 카탈로그 provider는 --providers 분산 후보에서 절대 제외한다
+#: 백업 전용 카탈로그 provider는 --providers 분산 후보에서 절대 제외한다
 #: — "백업 슬롯"은 free_llm.py 내부 폴백 체인 최하위만을 의미하며, 분산
 #: CLI를 통한 배정은 그 경계를 위반한다. gemini(기술 비호환)와는 별도 사유이므로
 #: 에러 메시지도 구분한다.
-_ROUND07_BACKUP_ONLY_PROVIDERS = frozenset({"github_models", "zhipu"})
+_BACKUP_ONLY_PROVIDERS = frozenset({"github_models", "zhipu"})
 
-#: 저RPM 백업 provider 목록(round-07 계약 §scope 1 [수렴 fold A-P0-3]) —
+#: 저RPM 백업 provider 목록 —
 #: --providers에 넣으면 배치 전체 처리 속도가 이 RPM으로 하향 평준화된다.
 #: 하드 블록 대상은 아니다(기술 비호환인 gemini만 하드 블록) — 경고만 출력.
 _LOW_RPM_WARNING_PROVIDERS = frozenset({"mistral"})
@@ -220,7 +254,7 @@ class ProviderSpecError(RuntimeError):
 def parse_providers_spec(spec: str) -> list[tuple[str, str]]:
     """`--providers "provider:model,provider:model"` 문자열을 파싱한다.
 
-    round-07 계약 §scope P0-1: 모델 ID 안에 `:`가 포함될 수 있으므로
+    모델 ID 안에 `:`가 포함될 수 있으므로
     (예: `openrouter:google/gemma-4-31b-it:free`) 각 항목에서
     **첫 번째 `:`만** provider/model 구분자로 쓴다(`str.split(":", 1)`).
 
@@ -248,10 +282,10 @@ def parse_providers_spec(spec: str) -> list[tuple[str, str]]:
             raise ProviderSpecError(f"--providers 항목에 provider가 비어 있습니다: {item!r}")
         if not model:
             raise ProviderSpecError(f"--providers 항목에 model이 비어 있습니다: {item!r}")
-        if provider.lower() in _ROUND07_BACKUP_ONLY_PROVIDERS:
+        if provider.lower() in _BACKUP_ONLY_PROVIDERS:
             raise ProviderSpecError(
-                f"--providers에 {provider!r}는 지정할 수 없습니다(round-07 계약 §scope [수렴 fold F-P1-2] — "
-                "이번 라운드에 신규 추가된 카탈로그 provider는 free_llm.py 내부 폴백 체인의 백업 슬롯 "
+                f"--providers에 {provider!r}는 지정할 수 없습니다("
+                "백업 전용 카탈로그 provider는 free_llm.py 내부 폴백 체인의 백업 슬롯 "
                 f"전용이며 --providers 분산 후보로 승격하지 않습니다): {item!r}"
             )
         entries.append((provider, model))
@@ -264,7 +298,7 @@ def parse_providers_spec(spec: str) -> list[tuple[str, str]]:
 
 def low_rpm_warning_message(providers: list[tuple[str, str]]) -> str | None:
     """저RPM 백업 provider가 --providers 목록에 있으면 경고 문구를 반환한다
-    (round-07 계약 §scope 1 [수렴 fold A-P0-3]). 없으면 None."""
+    없으면 None."""
     flagged = sorted({p for p, _ in providers if p.lower() in _LOW_RPM_WARNING_PROVIDERS})
     if not flagged:
         return None
@@ -278,7 +312,7 @@ def assign_providers_round_robin(
     items: list[QueueItem], providers: list[tuple[str, str]]
 ) -> dict[int, tuple[str, str]]:
     """항목별 provider/model을 입력 순서 기준 라운드로빈으로 결정적 배정한다
-    (round-07 계약 §scope 2 [수렴 fold A-P0-2] — 배정 방식 고정, 구현 선택지
+    (배정 방식 고정, 구현 선택지
     없음). 결정성 스코프: 같은 큐 파일 + 같은 --providers 목록 -> 같은 배정.
 
     반환: {item.index: (provider, model)} — item.index(1-based)를 키로 써서
@@ -293,7 +327,7 @@ def next_provider_in_cycle(
     providers: list[tuple[str, str]], current: tuple[str, str]
 ) -> tuple[str, str] | None:
     """재배정 대상 provider를 목록에서 다음 순번(순환)으로 결정적으로 정한다
-    (round-07 계약 §scope 3 [수렴 fold A-P2-6]). provider 목록이 1개뿐이면
+    provider 목록이 1개뿐이면
     재배정 대상이 없으므로 None을 반환한다."""
     if len(providers) <= 1:
         return None
@@ -427,16 +461,16 @@ class ManifestRecord:
     started_at: str
     finished_at: str
     vault_written: bool = False
-    #: round-07 계약 §scope 3 [수렴 fold C-P1-2/A-P0-4]: provider 가로분산
+    #: provider 가로분산
     #: 배정 필드. 기본값 None의 Optional로 추가해 하위호환을 보존한다 —
     #: `--providers` 미지정 시(기존 배치 동작) 항상 None으로 기록된다.
     assigned_provider: str | None = None
     assigned_model: str | None = None
     #: 재배정(1회 한정) 발생 시에만 채운다. `attempt`는 fetch retry 전용
-    #: 의미를 유지하고, 재배정은 이 별도 필드로 기록한다([수렴 fold F-P1-3]).
+    #: 의미를 유지하고, 재배정은 이 별도 필드로 기록한다.
     reassigned_provider: str | None = None
     reassigned_model: str | None = None
-    #: round-07 G5 리뷰 [P1] 수정: 재배정이 실제 발생한 경우에만 최초 시도의
+    #: 재배정이 실제 발생한 경우에만 최초 시도의
     #: pipe exit code/error_message를 보존한다(계약 §scope 3 재배정 기록 요건
     #: "최초 배정, 실패, 재배정 provider/model, 최종 상태를 기록"). 재배정
     #: 없이 하드 실패로 끝난 항목은 두 번째 필드가 필요 없으므로 None을
@@ -478,12 +512,12 @@ class ManifestRecord:
 _OUTCOME_VERIFIED = "verified"
 _OUTCOME_UNVERIFIED = "unverified"
 _OUTCOME_HARD_FAILURE = "hard_failure"
-#: round-29-H2 — 빈 no_speech 수집물의 「합성할 소스 없음」. 실패가 아니며
+#: 빈 no_speech 수집물의 「합성할 소스 없음」. 실패가 아니며
 #: 재배정·승격하지 않고 배치 exit code를 정하지 않는다(`_aggregate_exit_code`).
 _OUTCOME_NO_SYNTHESIS_SOURCE = "no_synthesis_source"
-#: rule-fix 추가 요구: challenge/failed 수집본은 노트를 만들지 않고 재수집 목록에 분리한다.
+#: challenge/failed 수집본은 노트를 만들지 않고 재수집 목록에 분리한다.
 _OUTCOME_RECOLLECT_REQUIRED = "recollect_required"
-#: round-42 — 고품질 일일 20회 한도 소진으로 다음 날(태평양 자정 초기화) 재개 대기.
+#: 무료 고품질 기본 40편(Helium 20 + Hydrogen 20) 소진으로 다음 날(태평양 자정 초기화) 재개 대기.
 _OUTCOME_DEFERRED_QUOTA = "deferred_quota"
 
 
@@ -589,6 +623,9 @@ def build_pipe_argv(
     model: str | None = None,
     source_kind: str | None = None,
     mode: str = "standard",
+    prefer_subscription: bool = False,
+    rework_note: str | None = None,
+    rework_strategy: str | None = None,
     subscription_vendor: str | None = None,
     subscription_model: str | None = None,
     subscription_critic_policy: str | None = None,
@@ -599,7 +636,7 @@ def build_pipe_argv(
 ) -> list[str]:
     """note_pipe.py subprocess 호출 argv를 구성한다.
 
-    round-06 G5 P0-A(stage-then-promote): 배치는 vault 모드에서도 note_pipe.py를
+    stage-then-promote: 배치는 vault 모드에서도 note_pipe.py를
     **항상 `--out <staging>`으로** 호출한다 — `--vault`는 절대 넘기지 않는다
     (note_pipe.py가 verified 판정 전에 실볼트에 쓰는 것을 원천 차단). 실볼트
     승격은 outcome 판정 후 `promote_to_vault`가 원자적으로 수행한다.
@@ -609,7 +646,7 @@ def build_pipe_argv(
     의존하지 않는다. staging은 machine path이므로 note_pipe.py의 ASCII
     sanitizer가 name을 처리한다(`_expected_note_path`가 동일 규칙 재현).
 
-    round-07 계약 §scope 2: `provider`/`model`이 주어지면(가로분산 모드)
+    `provider`/`model`이 주어지면(가로분산 모드)
     `note_pipe.py --provider --model`로 그대로 관통시킨다. 둘 다 None이면
     (=`--providers` 미지정 — 기존 동작 보존) 기존과 동일하게 note_pipe.py의
     기본값(DEFAULT_PROVIDER/DEFAULT_MODEL)에 맡기고 argv에 추가하지 않는다.
@@ -633,41 +670,38 @@ def build_pipe_argv(
         if source_kind not in {"transcript", "text_post"}:
             raise BatchConfigError(f"유효하지 않은 source_kind: {source_kind!r}")
         argv.extend(["--source-kind", source_kind])
+    if prefer_subscription:
+        argv.append("--prefer-subscription")
+    if rework_note:
+        argv.extend(["--rework-note", rework_note])
+    if rework_strategy:
+        argv.extend(["--rework-strategy", rework_strategy])
     if mode and mode != "standard":
         argv.extend(["--mode", mode])
         if mode == "high_quality":
             argv.append("--non-interactive")
-            has_approval_arg = False
-            if subscription_approval_text:
-                argv.extend(["--subscription-approval-text", subscription_approval_text])
-                has_approval_arg = True
-            if subscription_approved_at:
-                argv.extend(["--subscription-approved-at", subscription_approved_at])
-                has_approval_arg = True
-            if subscription_approved_vendor:
-                argv.extend(["--subscription-approved-vendor", subscription_approved_vendor])
-                has_approval_arg = True
-            if subscription_approved_model:
-                argv.extend(["--subscription-approved-model", subscription_approved_model])
-                has_approval_arg = True
-            if has_approval_arg:
-                argv.extend(["--subscription-max-notes", "1"])
-        elif mode == "subscription":
-            if subscription_vendor:
-                argv.extend(["--subscription-vendor", subscription_vendor])
-            if subscription_model:
-                argv.extend(["--subscription-model", subscription_model])
-            if subscription_critic_policy:
-                argv.extend(["--subscription-critic-policy", subscription_critic_policy])
-            if subscription_approval_text:
-                argv.extend(["--subscription-approval-text", subscription_approval_text])
-            if subscription_approved_at:
-                argv.extend(["--subscription-approved-at", subscription_approved_at])
-            if subscription_approved_vendor:
-                argv.extend(["--subscription-approved-vendor", subscription_approved_vendor])
-            if subscription_approved_model:
-                argv.extend(["--subscription-approved-model", subscription_approved_model])
-            argv.extend(["--subscription-max-notes", "1"])
+    has_approval_arg = bool(
+        subscription_approval_text
+        or subscription_approved_at
+        or subscription_approved_vendor
+        or subscription_approved_model
+    )
+    if mode == "subscription" or prefer_subscription or has_approval_arg:
+        if subscription_vendor:
+            argv.extend(["--subscription-vendor", subscription_vendor])
+        if subscription_model:
+            argv.extend(["--subscription-model", subscription_model])
+        if subscription_critic_policy:
+            argv.extend(["--subscription-critic-policy", subscription_critic_policy])
+        if subscription_approval_text:
+            argv.extend(["--subscription-approval-text", subscription_approval_text])
+        if subscription_approved_at:
+            argv.extend(["--subscription-approved-at", subscription_approved_at])
+        if subscription_approved_vendor:
+            argv.extend(["--subscription-approved-vendor", subscription_approved_vendor])
+        if subscription_approved_model:
+            argv.extend(["--subscription-approved-model", subscription_approved_model])
+        argv.extend(["--subscription-max-notes", "1"])
     return argv
 
 
@@ -746,11 +780,14 @@ class RunnerConfig:
     fetch_cmd_template: list[str]
     retry_count: int
     batch_out_dir: Path
-    #: round-07 계약 §scope 1 — `--providers` 파싱 결과([(provider, model), ...]).
+    #: `--providers` 파싱 결과([(provider, model), ...]).
     #: None/빈 리스트면 가로분산 미사용(기존 동작 보존 — note_pipe.py 기본값 사용).
     providers: list[tuple[str, str]] | None = None
-    #: round-42 3모드 구성(기본값 "standard"는 기존 배치 동작 100% 보존).
+    #: 3모드 구성(CLI 기본은 high_quality, RunnerConfig 기본값은 기존 테스트 하위호환 standard 유지).
     mode: str = "standard"
+    prefer_subscription: bool = False
+    rework_note: str | None = None
+    rework_strategy: str | None = None
     subscription_vendor: str = DEFAULT_SUBSCRIPTION_VENDOR
     subscription_model: str = DEFAULT_SUBSCRIPTION_MODEL
     subscription_critic_policy: str = DEFAULT_SUBSCRIPTION_CRITIC_POLICY
@@ -762,14 +799,14 @@ class RunnerConfig:
 
 
 def _pipe_out_dir_for_staging(config: RunnerConfig) -> Path:
-    """note_pipe.py에 항상 넘기는 `--out` staging 디렉터리(round-06 G5 P0-A —
+    """note_pipe.py에 항상 넘기는 `--out` staging 디렉터리(stage-then-promote —
     stage-then-promote).
 
     **vault 모드에서도** note_pipe.py는 이 staging 디렉터리로만 쓴다 —
     `--vault`를 note_pipe.py에 넘기지 않는다. note_pipe.py는 verified 판정
-    **이전**에 파일을 쓰므로(round-05 시맨틱), `--vault`로 직접 호출하면
+    **이전**에 파일을 쓰므로, `--vault`로 직접 호출하면
     unverified 노트가 `--allow-unverified-vault` 없이도 실볼트에 유입되고
-    max-vault-writes 캡을 우회한다(G5 P0-A). 배치는 항상 staging에 먼저 쓰고,
+    max-vault-writes 캡을 우회한다. 배치는 항상 staging에 먼저 쓰고,
     outcome 판정 후 캡 여유가 있을 때만 실볼트로 원자적 승격한다
     (`promote_to_vault`).
 
@@ -787,7 +824,7 @@ def _expected_note_path(config: RunnerConfig, *, name: str) -> Path:
     결정적으로 계산한다(계약 §3 — exit code만으로 unverified/hard failure를
     구분할 수 없으므로 파일 존재 여부가 1차 판정 근거).
 
-    round-06 G5 P0-A: vault 모드에서도 staging 경로를 반환한다 — note_pipe.py는
+    vault 모드에서도 staging 경로를 반환한다 — note_pipe.py는
     이제 항상 `--out staging`으로 호출되기 때문이다. 실볼트 최종 경로는
     `_vault_dest_path`가 별도로 계산한다(승격 대상). 두 경로가 서로 다른
     sanitizer를 쓰는 이유: staging은 machine path이므로 ASCII-safe
@@ -799,18 +836,18 @@ def _expected_note_path(config: RunnerConfig, *, name: str) -> Path:
 
 
 def _vault_dest_path(name: str) -> Path:
-    """staged 노트를 승격할 실볼트(`0-inbox`) 최종 경로(round-06 G5 P0-A).
+    """staged 노트를 승격할 실볼트(`0-inbox`) 최종 경로.
 
     Unicode 보존 sanitizer(`sanitize_vault_note_name`, T4)를 써서 한글 노트명을
     보존한다. 이 함수는 `DEFAULT_VAULT_INBOX`를 모듈 전역으로 참조하므로
     테스트는 그 상수를 monkeypatch해 실볼트를 절대 건드리지 않는다.
     """
     stem = sanitize_vault_note_name(name)
-    return DEFAULT_VAULT_INBOX / f"{stem}.md"
+    return _require_vault_inbox() / f"{stem}.md"
 
 
 class VaultPromotionError(RuntimeError):
-    """staged 노트를 실볼트로 승격하는 중 실패(대상 이미 존재 등, G5 P0-A P1)."""
+    """staged 노트를 실볼트로 승격하는 중 실패(대상 이미 존재 등)."""
 
     def __init__(self, message: str, *, file_left_in_vault: bool = False) -> None:
         super().__init__(message)
@@ -820,7 +857,7 @@ class VaultPromotionError(RuntimeError):
 def promote_to_vault(staged_note: Path, dest: Path) -> None:
     """staged 노트 파일을 실볼트 대상 경로로 **원자적 create-or-fail** 승격한다.
 
-    round-06 G5 P0-A(+ Antigravity P1): note_pipe.py의 덮어쓰기 방어는 이제
+    note_pipe.py의 덮어쓰기 방어는 이제
     staging에만 걸리므로, 실볼트 덮어쓰기는 배치가 직접 막아야 한다.
     `os.rename`은 cross-drive(예: C: staging → D: 볼트)에서 실패하므로
     `os.open(dest, O_CREAT|O_EXCL|O_WRONLY)`로 대상 파일을 원자적으로
@@ -882,11 +919,10 @@ def process_item(
             확인된 신규 파일 실쓰기 성공 시에만 증가"). list로 넘기는 이유는
             여러 항목 호출 사이에서 mutable 공유 상태가 필요하기 때문이다
             (모듈 최상위 전역 대신 호출자가 명시적으로 생성/전달).
-        assigned_provider/assigned_model: round-07 계약 §scope 2 — 라운드로빈
+        assigned_provider/assigned_model: 라운드로빈
             배정 결과. 둘 다 None이면 `--providers` 미지정(기존 동작 보존):
             note_pipe.py에 --provider/--model을 넘기지 않는다.
-        providers: 재배정 대상 계산에 쓰이는 --providers 전체 목록(round-07
-            계약 §scope 3 [수렴 fold A-P2-6] "다음 순번(순환)"). assigned_*가
+        providers: 재배정 대상 계산에 쓰이는 --providers 전체 목록("다음 순번(순환)"). assigned_*가
             None이면 사용되지 않는다.
     """
     item_id = f"{item.index:04d}-{sanitize_for_filename(item.name or _stable_id_from_url(item.url, item.index))}"
@@ -947,7 +983,7 @@ def process_item(
             )
 
     assert fetch_payload is not None
-    # rule-fix 추가 요구: challenge/failed 수집 상태는 노트를 만들지 않고 재수집 목록으로 분리한다.
+    # challenge/failed 수집 상태는 노트를 만들지 않고 재수집 목록으로 분리한다.
     recollect_reasons = get_recollect_reasons(fetch_payload)
     if recollect_reasons:
         recollect_path = config.batch_out_dir / "recollect.jsonl"
@@ -989,7 +1025,7 @@ def process_item(
             note_path=None,
             records=records,
         )
-    # round-29-H2 — 단건과 동일한 판정(is_empty_no_speech_payload)을 공유해
+    # 단건과 동일한 판정(is_empty_no_speech_payload)을 공유해
     # 원저자 OCR 카드뉴스·연속글이 no_speech에서 누락되지 않도록 한다.
     no_source_outcome = _OUTCOME_NO_SYNTHESIS_SOURCE
     if is_empty_no_speech_payload(fetch_payload):
@@ -1038,7 +1074,7 @@ def process_item(
         json.dumps(fetch_payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    # round-06 G5 P0-A(stage-then-promote): note_pipe.py는 vault 모드여도
+    # stage-then-promote: note_pipe.py는 vault 모드여도
     # 항상 staging(`--out`)으로만 쓴다. 캡 검사·실볼트 쓰기는 pipe 실행
     # 이후로 미룬다 — verified는 실행 후에만 알 수 있어 사전 가드가 원리상
     # 불가능하기 때문이다(기존 코드의 "사전 차단" 주석은 사실이 아니었다).
@@ -1055,6 +1091,9 @@ def process_item(
         model=assigned_model,
         source_kind=source_kind,
         mode=config.mode,
+        prefer_subscription=config.prefer_subscription,
+        rework_note=config.rework_note,
+        rework_strategy=config.rework_strategy,
         subscription_vendor=config.subscription_vendor,
         subscription_model=config.subscription_model,
         subscription_critic_policy=config.subscription_critic_policy,
@@ -1089,11 +1128,11 @@ def process_item(
     )
     note_exists = staging_note_path.is_file()
 
-    # ---- 1.5) 가로분산 재배정(round-07 계약 §scope 3 [수렴 fold A-P0-1/C-P1-1]) ----
+    # ---- 1.5) 가로분산 재배정 ----
     # 트리거는 pipe_hard_failure(exit 1 + 노트 부재)뿐이다 — unverified(exit 1 +
     # 노트 존재), invalid_run_record, exit 2(usage 오류)는 provider를 바꿔도
-    # 무의미하므로 재배정하지 않는다(round-06 "결정적 실패는 재시도하지 않는다" 유지).
-    # round-42 타 모드 자동 전환 0회 불변식: subscription·high_quality 모드에서는
+    # 무의미하므로 재배정하지 않는다("결정적 실패는 재시도하지 않는다" 유지).
+    # 타 모드 자동 전환 0회 불변식: subscription·high_quality 모드에서는
     # 1차 pipe가 exit 1 하드 실패로 끝나도 타 provider·일반품질(standard) 재배정을
     # 절대 수행하지 않는다(standard 모드 전용).
     reassigned_provider: str | None = None
@@ -1250,7 +1289,7 @@ _HEADER_TOTAL_KNOWN_RE = re.compile(r"^tokens_total_known:\s*(\d+)\s*$", re.MULT
 
 def _extract_usage_flags(note_text: str) -> tuple[bool, bool]:
     """노트 헤더에서 usage measured/estimated 플래그를 정직하게 분리 추출한다
-    (round-06 G5 P1-4 — 계약 §9 measured/estimated 구분).
+    (measured/estimated 구분).
 
     note_pipe.py가 헤더에 emit하는 두 필드를 단일 진실원천으로 파싱한다:
       - `tokens_total_known: N` — 집계된 known 토큰 총량(실측 또는 추정 합산).
@@ -1528,7 +1567,7 @@ def write_summary(results: list[ItemResult], path: Path) -> dict[str, object]:
     recollect_required_count = sum(1 for r in results if r.outcome == _OUTCOME_RECOLLECT_REQUIRED)
     deferred_quota_count = sum(1 for r in results if r.outcome == _OUTCOME_DEFERRED_QUOTA)
 
-    # round-29-H2: 「합성할 소스 없음」 건수는 기존 필드의 이름·값·위치를
+    # 「합성할 소스 없음」 건수는 기존 필드의 이름·값·위치를
     # 건드리지 않도록 맨 뒤에 덧붙인다.
     summary = {
         "total": len(results),
@@ -1576,7 +1615,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--vault",
         action="store_true",
         help=(
-            f"실볼트({DEFAULT_VAULT_INBOX}) 대상 모드. --commit-vault 없이는 dry-run(preview)만 "
+            f"실볼트({VAULT_INBOX_ENV_KEY} 또는 {VAULT_ROOT_ENV_KEY}/0-inbox) 대상 모드. --commit-vault 없이는 dry-run(preview)만 "
             "수행하고 실제로 쓰지 않습니다."
         ),
     )
@@ -1592,7 +1631,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "실제 fetch/note_pipe 실행 및 실쓰기 없이 대상 파일명·source_kind·배정 모델을 미리 점검한다. "
-            f"--out 지정 시 <out>/notes/ 스테이징 파일명을, --vault 지정 시 실볼트({DEFAULT_VAULT_INBOX}) "
+            f"--out 지정 시 <out>/notes/ 스테이징 파일명을, --vault 지정 시 실볼트({VAULT_INBOX_ENV_KEY} 또는 {VAULT_ROOT_ENV_KEY}/0-inbox) "
             "이름 규칙과 기존재 충돌을 점검하며 --out 또는 --batch-out-log-dir에 dry_run_manifest.jsonl과 "
             "dry_run_summary.json을 생성한다."
         ),
@@ -1610,7 +1649,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--providers",
         default=None,
         help=(
-            "provider 가로분산(round-07 계약 §scope P0-1). 형식: "
+            "provider 가로분산. 형식: "
             "'provider:model,provider:model'(모델 ID의 ':'는 첫 ':'만 구분자로 처리 — "
             "예: openrouter:google/gemma-4-31b-it:free). 입력 순서 기준 "
             "라운드로빈으로 항목별 배정한다. 미지정 시 기존 동작(단일 note_pipe.py 기본 "
@@ -1622,13 +1661,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         choices=_VALID_GENERATION_MODES,
-        default="standard",
-        help="배치 노트 생성 모드: standard(기본값) | high_quality | subscription(구독 — 이 버전에서는 막혀 있음).",
+        default="high_quality",
+        help=(
+            "배치 노트 생성 모드: high_quality(기본값 — 무료 Helium 20편 → Hydrogen 20편 자동 이어가기, "
+            "한 편에 한 번 쓰기) | standard(일반품질 — Flash 3.8 이하 저품질 폴백 풀) | "
+            "subscription(구독 — Antigravity(agy)만 열림; Claude·Codex·Grok는 잠금)."
+        ),
+    )
+    parser.add_argument(
+        "--prefer-subscription",
+        action="store_true",
+        default=False,
+        help="무료 40편 한도가 남아 있어도 바로 구독 모드로 최고 품질 노트를 생성합니다(기존 승인 가드 필수).",
+    )
+    parser.add_argument(
+        "--rework-note",
+        default=None,
+        help="품질에 미달하는 기존 무료 노트(.md) 경로를 지정해 다시 고칩니다.",
+    )
+    parser.add_argument(
+        "--rework-strategy",
+        default=None,
+        help="재수정 전략 슬롯(b3 전체 1회 재작성 | report_only 검수 보고 전용; b2 동시 수정 거부, b1 미구현).",
     )
     subscription_group = parser.add_argument_group(
-        "구독 모드(이 버전에서는 막혀 있음)",
-        "--mode subscription은 안내를 내고 종료 코드 1로 끝납니다(아래 옵션 무효). "
-        "단, 승인·시각·벤더·모델·최대 편수 옵션은 --mode high_quality의 agy(Hydrogen·Helium) 경로에 필요합니다.",
+        "구독 모드(Antigravity agy만 열림 · Claude/Codex/Grok 잠금)",
+        "지금은 Antigravity(agy) 구독만 사용할 수 있으며 Claude·Codex·Grok는 종료 코드 1로 차단됩니다. "
+        "승인·시각·벤더·모델·편수 옵션은 구독 경로에 필요합니다.",
     )
     subscription_group.add_argument(
         "--subscription-vendor",
@@ -1700,7 +1759,10 @@ def _load_items(args: argparse.Namespace) -> list[QueueItem]:
 
 
 def _is_path_inside_vault_inbox(candidate: Path) -> bool:
-    vault_resolved = DEFAULT_VAULT_INBOX.resolve()
+    vault_inbox = _resolve_vault_inbox()
+    if vault_inbox is None:
+        return False
+    vault_resolved = vault_inbox.resolve()
     cand_resolved = candidate.resolve()
     return cand_resolved == vault_resolved or cand_resolved.is_relative_to(vault_resolved)
 
@@ -1715,7 +1777,7 @@ def _validate_vault_args(args: argparse.Namespace, items: list[QueueItem], parse
         )
         if preview_dir_raw and _is_path_inside_vault_inbox(Path(preview_dir_raw)):
             parser.error(
-                f"dry-run 출력 디렉터리({preview_dir_raw})로 실볼트({DEFAULT_VAULT_INBOX}) 경로를 지정할 수 없습니다."
+                f"dry-run 출력 디렉터리({preview_dir_raw})로 실볼트({_resolve_vault_inbox()}) 경로를 지정할 수 없습니다."
             )
     if not args.vault:
         return
@@ -1737,13 +1799,22 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.mode == "subscription":
-        # 큐 읽기·dry-run보다 먼저 본다 — 돌지 못하는 배치의 미리보기를 내지 않는다.
+    if args.mode == "subscription" or getattr(args, "prefer_subscription", False):
+        # 큐 읽기·dry-run보다 먼저 벤더별 잠금을 본다(Antigravity agy만 열림, Claude·Codex·Grok 잠금).
         try:
-            require_subscription_mode_unlocked()
+            require_subscription_mode_unlocked(
+                getattr(args, "subscription_vendor", DEFAULT_SUBSCRIPTION_VENDOR)
+            )
         except SubscriptionModeError as exc:
             logger.error("%s", exc)
             raise SystemExit(1) from exc
+
+    # 배치 모든 모드에서 b2 동시 수정 전략을 큐 읽기 전에 즉시 거부한다.
+    try:
+        resolve_repair_strategy(getattr(args, "rework_strategy", None), env_file=_active_env_file())
+    except HighQualityConfigError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(1) from exc
 
     try:
         items = _load_items(args)
@@ -1752,7 +1823,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(2) from exc
 
     providers: list[tuple[str, str]] | None = None
-    # round-07 G5 리뷰 [P2-1] 수정: `is not None`으로 빈 문자열도 파싱 단계로
+    # `is not None`으로 빈 문자열도 파싱 단계로
     # 보낸다 — 기존 `if args.providers:`는 `--providers ""`(falsy)를 조용히
     # "미지정"으로 취급해 우회시켰다. 빈 문자열은 parse_providers_spec의
     # 명확한 ProviderSpecError를 타야 한다.
@@ -1766,12 +1837,22 @@ def main(argv: list[str] | None = None) -> None:
         if warning:
             logger.warning("%s", warning)
 
-    _validate_vault_args(args, items, parser)
+    try:
+        if args.vault:
+            _require_vault_inbox()
+        _validate_vault_args(args, items, parser)
+    except BatchConfigError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(1) from exc
 
     if args.dry_run or (args.vault and not args.commit_vault):
         # dry-run/preview 모드(계약 §4) — 예상 대상 파일명·배정·충돌 여부를 점검하고
         # 실제 fetch/pipe 및 실볼트 쓰기는 수행하지 않는다.
-        _run_vault_dry_run(items, args, providers=providers)
+        try:
+            _run_vault_dry_run(items, args, providers=providers)
+        except BatchConfigError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(1) from exc
         return
 
     batch_out_dir = _resolve_batch_out_dir(args)
@@ -1786,7 +1867,10 @@ def main(argv: list[str] | None = None) -> None:
         retry_count=args.retry,
         batch_out_dir=batch_out_dir,
         providers=providers,
-        mode=getattr(args, "mode", "standard") or "standard",
+        mode=getattr(args, "mode", "high_quality") or "high_quality",
+        prefer_subscription=bool(getattr(args, "prefer_subscription", False)),
+        rework_note=getattr(args, "rework_note", None),
+        rework_strategy=getattr(args, "rework_strategy", None),
         subscription_vendor=getattr(args, "subscription_vendor", DEFAULT_SUBSCRIPTION_VENDOR),
         subscription_model=getattr(args, "subscription_model", DEFAULT_SUBSCRIPTION_MODEL),
         subscription_critic_policy=getattr(
@@ -1827,16 +1911,25 @@ def run_batch(
     config: RunnerConfig,
     fetch_fn: Callable[[list[str]], dict] | None = None,
     pipe_fn: Callable[[list[str]], PipeInvocationResult] | None = None,
+    free_first: bool = True,
 ) -> list[ItemResult]:
     """항목 리스트를 순회 실행한다(한 항목 실패가 나머지를 막지 않는다, 계약 §3)."""
-    # round-42 구독 모드 사전 승인·허용 모델 엄격 검증(미승인·차단 모델 시 호출 0회 정지)
+    # 전 모드(standard/high_quality/subscription/rework)에서 b2 동시 수정 전략 즉시 거부
+    resolve_repair_strategy(config.rework_strategy, env_file=_active_env_file())
+    if config.vault and config.commit_vault:
+        _require_vault_inbox()
+
+    # 구독 모드 사전 승인·허용 모델 엄격 검증(미승인·차단 모델 시 호출 0회 정지)
     subscription_max_notes: int | None = None
-    if config.mode == "subscription":
+    if config.mode == "subscription" or config.prefer_subscription:
         spec = resolve_subscription_model(config.subscription_vendor, config.subscription_model)
         if config.subscription_max_notes is None:
             raise SubscriptionApprovalRequiredError(
                 "구독 모드 일괄 실행은 --subscription-max-notes 승인이 필수입니다. 호출 0회로 중단합니다."
             )
+        effective_critic_policy, _converted_from = resolve_effective_subscription_critic_policy(
+            spec, config.subscription_critic_policy
+        )
         validate_subscription_approval(
             spec=spec,
             approval_text=config.subscription_approval_text,
@@ -1845,24 +1938,48 @@ def run_batch(
             approved_model=config.subscription_approved_model,
             max_notes=config.subscription_max_notes,
             requested_notes=1,
-            critic_policy=config.subscription_critic_policy,
+            critic_policy=effective_critic_policy,
         )
         subscription_max_notes = int(config.subscription_max_notes)
 
     elif config.mode == "high_quality":
+        hq_cfg = None
         try:
-            hq_cfg = load_high_quality_config(env_file=ENV_FILE)
+            hq_cfg = load_high_quality_config(env_file=_active_env_file())
         except HighQualityConfigError:
+            # free_first에서 writer 미설정 + critic 슬롯이 명시 설정된 경우만 agy 크리틱 승인 가드를 적용한다.
+            if free_first:
+                try:
+                    explicit_critic_slots = load_high_quality_critic_slots(
+                        env_file=_active_env_file(),
+                        allow_default=False,
+                    )
+                except HighQualityConfigError:
+                    explicit_critic_slots = ()
+                if explicit_critic_slots:
+                    try:
+                        cand_cfg = load_high_quality_config(
+                            env_file=_active_env_file(),
+                            allow_default_free_pool=True,
+                        )
+                    except HighQualityConfigError:
+                        cand_cfg = None
+                    if cand_cfg is not None and cand_cfg.critic_slots:
+                        hq_cfg = cand_cfg
             # 오류 문구가 아니라 raw HIGH_QUALITY_* 값에 구독 벤더·별칭이 들었는지 직접 판정한다.
-            if raw_high_quality_env_has_subscription_route(env_file=ENV_FILE):
+            if hq_cfg is None and raw_high_quality_env_has_subscription_route(env_file=_active_env_file()):
                 raise
-            hq_cfg = None
         if hq_cfg is not None:
+            candidate_routes = (
+                ((slot.provider, slot.model) for slot in hq_cfg.critic_slots)
+                if free_first
+                else (
+                    (hq_cfg.writer.provider, hq_cfg.writer.model),
+                    *((slot.provider, slot.model) for slot in hq_cfg.critic_slots),
+                )
+            )
             agy_models: list[str] = []
-            for candidate_provider, candidate_model in (
-                (hq_cfg.writer.provider, hq_cfg.writer.model),
-                *((slot.provider, slot.model) for slot in hq_cfg.critic_slots),
-            ):
+            for candidate_provider, candidate_model in candidate_routes:
                 if candidate_provider.lower() == "agy":
                     norm_m = candidate_model.strip().lower()
                     if norm_m not in agy_models:
@@ -1889,7 +2006,7 @@ def run_batch(
     vault_write_count = [0]
     subscription_dispatched = 0
     results: list[ItemResult] = []
-    # round-07 계약 §scope 2 [수렴 fold A-P0-2]: 입력 순서 기준 라운드로빈으로
+    # 입력 순서 기준 라운드로빈으로
     # 배치 시작 시 1회 결정적으로 배정한다(같은 큐+같은 --providers -> 같은 배정).
     assignment_map = assign_providers_round_robin(items, config.providers or [])
     for idx_pos, item in enumerate(items):
@@ -1977,7 +2094,7 @@ def run_batch(
                         usage_estimated=False,
                         started_at=now,
                         finished_at=now,
-                        # round-07 G5 리뷰 [P2-2] 수정: 이미 계산돼 있는
+                        # 이미 계산돼 있는
                         # 배정 정보를 폴백 레코드에도 전달해 어느 항목이
                         # 어느 provider/model에 배정된 채로 unexpected
                         # exception을 만났는지 manifest에서 추적 가능하게 한다.
@@ -2000,7 +2117,7 @@ def run_batch(
             if any(rec.pipe_exit_code is not None for rec in result.records):
                 subscription_dispatched += 1
 
-        # 고품질 모드 일일 20회 소진(deferred_quota) 시 일반품질로 자동 전환하지 않고 즉시 정지
+        # 무료 고품질 기본 40편(Helium 20 + Hydrogen 20) 소진(deferred_quota) 시 Flash 3.8 이하 저품질 경로로 자동 전환하지 않고 즉시 정지
         if config.mode == "high_quality" and result.outcome == _OUTCOME_DEFERRED_QUOTA:
             now = _now_iso()
             for rem_item in items[idx_pos + 1 :]:
@@ -2024,8 +2141,8 @@ def run_batch(
                                 note_path=None,
                                 error_kind="deferred_quota",
                                 error_message=(
-                                    "고품질 일일 20회 한도 소진으로 일반품질 전환 없이 "
-                                    "deferred_quota 대기 기록 후 정지했습니다."
+                                    "무료 고품질 기본 40편(Helium 20 + Hydrogen 20) 소진으로 "
+                                    "Flash 3.8 이하 저품질 경로 전환 없이 deferred_quota 대기 기록 후 정지했습니다."
                                 ),
                                 usage_measured=False,
                                 usage_estimated=False,
@@ -2075,6 +2192,7 @@ def _run_vault_dry_run(
     실볼트 바깥 해당 디렉터리에 `dry_run_manifest.jsonl`과 `dry_run_summary.json`을 기록한다.
     """
     is_vault_mode = bool(getattr(args, "vault", False))
+    vault_inbox = _require_vault_inbox() if is_vault_mode else None
     staging_notes_dir = (_resolve_batch_out_dir(args) / "notes") if not is_vault_mode else None
     print("[dry-run] 실제 fetch/note_pipe 및 실볼트 쓰기 없이 대상 파일명과 충돌 여부를 미리 점검합니다.")
     assignment_map = assign_providers_round_robin(items, providers or [])
@@ -2123,7 +2241,7 @@ def _run_vault_dry_run(
             status = "missing_name"
             issues.append("missing_name")
             name_display = "(NAME 필수 — 실볼트 모드는 큐 항목에 name이 있어야 합니다)"
-            target_display = str(DEFAULT_VAULT_INBOX / "MISSING-NAME.md")
+            target_display = str(vault_inbox / "MISSING-NAME.md")
         else:
             name_display = item.name
             try:
@@ -2134,7 +2252,7 @@ def _run_vault_dry_run(
                 error_message = str(exc)
                 target_display = f"<VaultNameError: {exc}>"
             else:
-                target_path = DEFAULT_VAULT_INBOX / f"{sanitized_name}.md"
+                target_path = vault_inbox / f"{sanitized_name}.md"
                 target_path_str = str(target_path)
                 target_display = target_path_str
                 folded = sanitized_name.casefold()
@@ -2187,7 +2305,7 @@ def _run_vault_dry_run(
     summary: dict[str, object] = {
         "dry_run": True,
         "mode": "vault" if is_vault_mode else "staging",
-        "vault_inbox": str(DEFAULT_VAULT_INBOX) if is_vault_mode else None,
+        "vault_inbox": str(vault_inbox) if is_vault_mode else None,
         "total": len(items),
         **counts,
         "source_kind_counts": source_kind_counts,
@@ -2217,7 +2335,7 @@ def _run_vault_dry_run(
         preview_dir = Path(preview_dir_raw)
         if _is_path_inside_vault_inbox(preview_dir):
             raise BatchConfigError(
-                f"dry-run 출력 디렉터리({preview_dir})로 실볼트({DEFAULT_VAULT_INBOX}) 경로를 지정할 수 없습니다."
+                f"dry-run 출력 디렉터리({preview_dir})로 실볼트({vault_inbox or _resolve_vault_inbox()}) 경로를 지정할 수 없습니다."
             )
         preview_dir.mkdir(parents=True, exist_ok=True)
         manifest_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in records)

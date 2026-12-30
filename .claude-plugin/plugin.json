@@ -1,0 +1,25 @@
+{
+  "name": "notefactory",
+  "version": "0.1.9",
+  "description": "Turn Sipher's normalized JSON into structured Korean knowledge notes with source-preservation checks and companion .run.json records.",
+  "author": {
+    "name": "stepbyjason-lab",
+    "url": "https://github.com/stepbyjason-lab"
+  },
+  "homepage": "https://github.com/stepbyjason-lab/notefactory",
+  "repository": "https://github.com/stepbyjason-lab/notefactory",
+  "license": "MIT",
+  "keywords": [
+    "notefactory",
+    "sipher",
+    "markdown",
+    "knowledge-notes",
+    "obsidian",
+    "transcript",
+    "skills"
+  ],
+  "mcpServers": {},
+  "skills": [
+    "./skills/"
+  ]
+}

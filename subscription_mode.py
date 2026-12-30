@@ -1,18 +1,19 @@
 """구독 모드(Mode 3, second-opinion CLI 및 AG Cascade RPC 경유) 정책·레지스트리·컨텍스트 가드·예상치·승인 게이트.
 
-현재 이 버전에서는 `SUBSCRIPTION_MODE_LOCKED`로 막혀 있다(`require_subscription_mode_unlocked`).
-아래 불변식은 잠금을 풀었을 때의 동작이다.
+현재 이 버전에서는 `SUBSCRIPTION_VENDOR_LOCKS`로 벤더별 잠금을 제어한다(`require_subscription_mode_unlocked`).
+지금은 Antigravity(`agy`) 구독만 열려 있으며, `claude`·`codex`·`grok`는 잠겨 있다.
 
 설계 불변식:
 - 기본 비활성(`OFF`)이며, 고품질/일반품질 모드의 실패·한도 소진 시 자동 전환 `0회`.
 - 모델 레지스트리:
+  - `agy:gemini-helium` (기본값, `DEFAULT_SUBSCRIPTION_MODEL`): 활성(`ENABLED`), `--model gemini-helium-high`, 교차 검수 `gemini-4-hydrogen-high`, 컨텍스트 1,000,000 tok.
   - `agy:gemini-4-hydrogen`: 활성(`ENABLED`), `--model gemini-4-hydrogen-high` (`--effort` 미전달), 컨텍스트 1,000,000 tok.
-  - `codex:gpt-6-luna`: 활성(`ENABLED`, 기본 `enabled=True`, 별도 `EstimationProfile` 보유, 토글 비활성 가능), 컨텍스트 475,000 tok.
-  - `claude:claude-haiku-5-5`: 활성(`ENABLED`, 별칭 `haiku`, 별도 `EstimationProfile` 보유), 컨텍스트 200,000 tok.
+  - `codex:gpt-6-luna`: 잠금(`PENDING_EVAL`, `enabled=False`, 별도 `EstimationProfile` 보유, 벤더 잠금 해제 전 사용 불가 — 환경변수·옵션·토글 우회 불가), 컨텍스트 475,000 tok — 무료 Flash 보수적 3열 교정표 + Luna 1회 쓰기 구현 보존.
+  - `claude:claude-haiku-5-5`: 잠금(`PENDING_EVAL`, `enabled=False`, 별칭 `haiku`, 별도 `EstimationProfile` 보유, 벤더 잠금 해제 전 사용 불가), 컨텍스트 200,000 tok.
   - 전 벤더 중간·상위 모델(`sonnet`, `opus`, `terra`, `sol`, `fable`, `carbon`, `neon`,
     `ultra`, `pro`): 영구 하드 차단(`PERMANENTLY_EXCLUDED`, 환경변수로도 우회 불가).
 - AG 경로 전송 정책:
-  - `<= 180 KB` 기본 입력은 기존 `second-opinion` `dispatch.mjs` CLI 경유(`D-14`)를 유지한다.
+  - `<= 180 KB` 기본 입력은 기존 `second-opinion` `dispatch.mjs` CLI 경유를 유지한다.
   - `> 180 KB` 원문/브리프(또는 `NOTEFACTORY_AG_TRANSPORT=cascade`)는 파일 넘기기·시간 분할 없이
     로컬 LS RPC(`GetUserStatus` 동적 `modelOrAlias` 해석 → `CreateConversation` →
     `SendUserCascadeMessage` `maxTokensPerUserInputStep` 상향 → `GetConversation` IDLE 대기 →
@@ -21,15 +22,17 @@
     즉시 정지하고 사용자에게 알린다.
 - 실시간 잔여량 조회: `tools/vendor_usage.py::snapshot_usage()`를 우선 호출하고,
   AGY가 `local_rpc_unavailable`/`auth_error`일 때 `%LOCALAPPDATA%/agy/bin/agy.exe usage --json`
-  단독 안전 폴백을, Claude가 `rate_limited`/`window_unclassifiable`일 때 최근 미만료
-  `usage-guard.last-measurement.json` 캐시 또는 비차단 `claude_oauth_429_unmeasured`를 반환한다.
+  단독 안전 폴백을, Claude가 `rate_limited`/`window_unclassifiable`일 때
+  비차단 `claude_oauth_429_unmeasured`를 반환한다.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import math
 import os
@@ -46,7 +49,11 @@ from free_llm import (
     ProviderCallError,
     is_high_quality_allowed_agy_route,
 )
-from note_harness import LONG_DOC_SPLIT_MIN_SOURCE_BYTES, LONG_NOTE_SPLIT_MIN_SOURCE_BYTES
+from note_harness import (
+    LONG_DOC_SPLIT_MIN_SOURCE_BYTES,
+    LONG_NOTE_SPLIT_MIN_SOURCE_BYTES,
+    resolve_critic_split_plan,
+)
 
 AG_CASCADE_THRESHOLD_BYTES = 180_000
 AG_SOURCE_MAX_UTF8_BYTES = AG_CASCADE_THRESHOLD_BYTES  # 하위 참조 호환 상수
@@ -66,7 +73,6 @@ _DEFAULT_VENDOR_CONTEXT_LIMITS: dict[str, tuple[int, int]] = {
     "codex": (CODEX_LUNA_CONTEXT_LIMIT_TOKENS, CODEX_CONTEXT_RESERVE_TOKENS),
     "claude": (CLAUDE_HAIKU_CONTEXT_LIMIT_TOKENS, CLAUDE_CONTEXT_RESERVE_TOKENS),
 }
-CLAUDE_USAGE_CACHE_TTL_SECONDS = 6 * 3600
 LONG_DOC_SPLIT_CRITIC_MIN_SOURCE_BYTES = LONG_DOC_SPLIT_MIN_SOURCE_BYTES
 LONG_DOC_SPLIT_CRITIC_MAX_SLICES = 4
 
@@ -79,7 +85,8 @@ _AG_TERMINAL_FAILURE_STATES = frozenset({"RUN_STATE_FAILED", "RUN_STATE_ERROR", 
 VALID_SUBSCRIPTION_CRITIC_POLICIES = ("same_vendor", "high_quality_flash", "none")
 DEFAULT_SUBSCRIPTION_CRITIC_POLICY = "same_vendor"
 DEFAULT_SUBSCRIPTION_VENDOR = "agy"
-DEFAULT_SUBSCRIPTION_MODEL = "gemini-4-hydrogen"
+# 기본 구성: 무료 40편 뒤 Antigravity(agy) 구독은 Helium 쓰기 + Hydrogen 교차 검사.
+DEFAULT_SUBSCRIPTION_MODEL = "gemini-helium"
 
 # 영구 하드 차단 벤더·모델 키워드(환경변수로 절대 우회 불가, free_llm 단일 정본 공유).
 _PERMANENTLY_EXCLUDED_VENDORS: frozenset[str] = frozenset()
@@ -100,6 +107,10 @@ _MODEL_ALIASES = {
     ("agy", "gemini-4-hydrogen"): "gemini-4-hydrogen",
     ("agy", "gemini-4-hydrogen-high"): "gemini-4-hydrogen",
     ("agy", "gemini-4-hydrogen-medium"): "gemini-4-hydrogen",
+    ("agy", "helium"): "gemini-helium",
+    ("agy", "gemini-helium"): "gemini-helium",
+    ("agy", "gemini-helium-high"): "gemini-helium",
+    ("agy", "gemini-helium-medium"): "gemini-helium",
     ("codex", "luna"): "gpt-6-luna",
     ("codex", "gpt-6-luna"): "gpt-6-luna",
     ("claude", "haiku"): "claude-haiku-5-5",
@@ -116,7 +127,7 @@ class SubscriptionModeLockedError(SubscriptionModeError):
 
 
 class SubscriptionModelBlockedError(SubscriptionModeError):
-    """영구 차단 모델 또는 비활성 보류 슬롯 지정 시 호출 0회 차단 예외."""
+    """제외 대상 모델 또는 비활성 보류 슬롯 지정 시 호출 0회 차단 예외."""
 
 
 class SubscriptionApprovalRequiredError(SubscriptionModeError):
@@ -200,7 +211,7 @@ class SubscriptionModelSpec:
     context_reserve_tokens: int = AG_CONTEXT_RESERVE_TOKENS
 
 
-# 실측 기반 추정 계수(PHASE0-SURVEY.md §6.3, metrics_abcd.json Hydrogen 7편 회귀).
+# 실측 기반 추정 계수(Hydrogen 7편 회귀).
 _AGY_HYDROGEN_ESTIMATION = EstimationProfile(
     in_base=24_600.0,
     in_per_char=0.63,
@@ -242,7 +253,7 @@ _CLAUDE_HAIKU_ESTIMATION = EstimationProfile(
     output_weight=4.0,
 )
 
-# 구독 모드 공식 모델 레지스트리(설정 토글로 codex:gpt-6-luna 활성/비활성 전환 가능).
+# 구독 모드 공식 모델 레지스트리(`SUBSCRIPTION_VENDOR_LOCKS` 기준 agy만 해제, claude·codex·grok 잠금).
 SUBSCRIPTION_MODEL_REGISTRY: dict[str, SubscriptionModelSpec] = {
     "agy:gemini-4-hydrogen": SubscriptionModelSpec(
         key="agy:gemini-4-hydrogen",
@@ -253,8 +264,22 @@ SUBSCRIPTION_MODEL_REGISTRY: dict[str, SubscriptionModelSpec] = {
         status="ENABLED",
         enabled=True,
         estimation=_AGY_HYDROGEN_ESTIMATION,
+        critic_model="gemini-helium-high",
+        notes="안티(agy) 구독 활성 슬롯 — 교차 크리틱(Helium)",
+        context_limit_tokens=AG_HYDROGEN_CONTEXT_LIMIT_TOKENS,
+        context_reserve_tokens=AG_CONTEXT_RESERVE_TOKENS,
+    ),
+    "agy:gemini-helium": SubscriptionModelSpec(
+        key="agy:gemini-helium",
+        vendor="agy",
+        model_id="gemini-helium",
+        dispatch_model="gemini-helium-high",
+        dispatch_effort=None,
+        status="ENABLED",
+        enabled=True,
+        estimation=_AGY_HYDROGEN_ESTIMATION,
         critic_model="gemini-4-hydrogen-high",
-        notes="12-07/12-18 시험 A·B·C 검증 완료 활성 슬롯",
+        notes="안티(agy) 구독 활성 슬롯 — 교차 크리틱(Hydrogen, 실측 전 추정 계수 임시 준용)",
         context_limit_tokens=AG_HYDROGEN_CONTEXT_LIMIT_TOKENS,
         context_reserve_tokens=AG_CONTEXT_RESERVE_TOKENS,
     ),
@@ -264,11 +289,11 @@ SUBSCRIPTION_MODEL_REGISTRY: dict[str, SubscriptionModelSpec] = {
         model_id="gpt-6-luna",
         dispatch_model="gpt-6-luna",
         dispatch_effort="high",
-        status="ENABLED",
-        enabled=True,
+        status="PENDING_EVAL",
+        enabled=False,
         estimation=_CODEX_LUNA_ESTIMATION,
-        critic_model="gpt-6-luna",
-        notes="round-44 저비용 구독 활성 슬롯(475K 컨텍스트, 환경변수·API 토글 비활성 가능)",
+        critic_model="gemini-3.8-flash",  # 무료 Flash 검수 전환 (Codex same_vendor 크리틱 금지)
+        notes="잠금 유지(선노출 차단) — 무료 Flash 보수적 3열 교정표 + Luna 1회 쓰기 구현 보존",
         context_limit_tokens=CODEX_LUNA_CONTEXT_LIMIT_TOKENS,
         context_reserve_tokens=CODEX_CONTEXT_RESERVE_TOKENS,
     ),
@@ -278,33 +303,68 @@ SUBSCRIPTION_MODEL_REGISTRY: dict[str, SubscriptionModelSpec] = {
         model_id="claude-haiku-5-5",
         dispatch_model="claude-haiku-5-5",
         dispatch_effort="high",
-        status="ENABLED",
-        enabled=True,
+        status="PENDING_EVAL",
+        enabled=False,
         estimation=_CLAUDE_HAIKU_ESTIMATION,
         critic_model="claude-haiku-5-5",
-        notes="round-44 저비용 구독 활성 슬롯(Claude Haiku 5.5, 200K 컨텍스트)",
+        notes="잠금 유지(선노출 차단)",
         context_limit_tokens=CLAUDE_HAIKU_CONTEXT_LIMIT_TOKENS,
         context_reserve_tokens=CLAUDE_CONTEXT_RESERVE_TOKENS,
     ),
 }
 
-# Codex Luna 슬롯 기본 토글 상태(명시 비활성 토글 시에만 차단; 영구 차단 모델에는 절대 미적용).
-CODEX_LUNA_ENABLED_DEFAULT = True
+# Codex Luna 슬롯 기본 토글 상태(잠금 유지; 환경변수·옵션·토글로 우회 불가).
+CODEX_LUNA_ENABLED_DEFAULT = False
 
 
-# 결정 원장 D-35: 품질 기준(D-27)을 채울 때까지 구독 모드를 돌리지 않는다. 다시 여는 방법은
-# 이 상수를 코드에서 바꾸는 것뿐이다 — 환경변수·옵션으로 푸는 길을 만들지 않는다.
-SUBSCRIPTION_MODE_LOCKED = True
+# 지금은 Antigravity(agy) 구독만 열고 Claude·Codex·Grok는 잠금을 유지한다.
+# 환경변수·옵션·토글 호출로 잠긴 벤더를 우회해 여는 길을 만들지 않는다.
+SUBSCRIPTION_VENDOR_LOCKS: dict[str, bool] = {
+    "agy": False,
+    "claude": True,
+    "codex": True,
+    "grok": True,
+}
+SUBSCRIPTION_MODE_LOCKED = False
 SUBSCRIPTION_MODE_LOCKED_MESSAGE = (
-    "구독 모드(--mode subscription)는 이 버전에서 막혀 있습니다. 모델을 부르지 않았고 노트도 만들지 "
-    "않았습니다. --mode standard(기본값)나 --mode high_quality를 쓰세요."
+    "구독 모드(--mode subscription)의 해당 벤더는 잠겨 있습니다. "
+    "모델을 부르지 않았고 노트도 만들지 않았습니다. 지금은 Antigravity(agy) 구독만 사용할 수 있습니다."
 )
 
 
-def require_subscription_mode_unlocked() -> None:
-    """구독 모드의 유일한 관문. 잠겨 있으면 모델 호출·사용량 조회·승인 검사 전에 멈춘다."""
+def is_subscription_vendor_locked(vendor: str) -> bool:
+    """벤더별 구독 잠금 상태를 반환한다(미등록 벤더는 fail-closed로 잠금 취급)."""
+    if SUBSCRIPTION_MODE_LOCKED:
+        return True
+    norm_vendor = normalize_subscription_vendor(vendor)
+    return bool(SUBSCRIPTION_VENDOR_LOCKS.get(norm_vendor, True))
+
+
+def require_subscription_mode_unlocked(vendor: str | None = None) -> None:
+    """구독 모드의 벤더별 유일 관문. 잠겨 있으면 모델 호출·사용량 조회·승인 검사 전에 멈춘다."""
     if SUBSCRIPTION_MODE_LOCKED:
         raise SubscriptionModeLockedError(SUBSCRIPTION_MODE_LOCKED_MESSAGE)
+    if vendor is not None:
+        norm_vendor = normalize_subscription_vendor(vendor)
+        if SUBSCRIPTION_VENDOR_LOCKS.get(norm_vendor, True):
+            raise SubscriptionModeLockedError(
+                f"구독 모드 벤더({norm_vendor})는 잠겨 있습니다. "
+                "모델을 부르지 않았고 노트도 만들지 않았습니다. 지금은 Antigravity(agy) 구독만 사용할 수 있습니다."
+            )
+
+
+def format_model_display_label(
+    provider: str,
+    model: str,
+    *,
+    model_reported: str | None = None,
+) -> str:
+    """`agy`처럼 백엔드 실측 모델명이 보고되지 않는 경로는 「요청한 모델」로 표기한다."""
+    norm_vendor = normalize_subscription_vendor(provider)
+    rep = str(model_reported or "none").strip().lower()
+    if norm_vendor == "agy" and rep in {"none", "not-tracked", ""}:
+        return f"요청한 모델: {model}"
+    return model
 
 
 def normalize_subscription_vendor(vendor: str) -> str:
@@ -323,10 +383,10 @@ def is_permanently_excluded_model(vendor: str, model: str) -> tuple[bool, str]:
     norm_vendor = normalize_subscription_vendor(vendor)
     norm_model = (model or "").strip().lower()
     if norm_vendor in _PERMANENTLY_EXCLUDED_VENDORS:
-        return True, f"PERMANENTLY_EXCLUDED: 벤더 '{norm_vendor}'는 구독 모드에서 영구 차단되었습니다."
+        return True, f"PERMANENTLY_EXCLUDED: 벤더 '{norm_vendor}'는 구독 모드에서 허용되지 않습니다."
     for token in _PERMANENTLY_EXCLUDED_MODEL_TOKENS:
         if token in norm_model:
-            return True, f"PERMANENTLY_EXCLUDED: 모델 '{norm_vendor}:{norm_model}'는 영구 차단 대상('{token}')입니다."
+            return True, f"PERMANENTLY_EXCLUDED: 모델 '{norm_vendor}:{norm_model}'는 제외 대상('{token}')입니다."
     return False, ""
 
 
@@ -335,7 +395,9 @@ def is_codex_luna_enabled(
     toggle_override: bool | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    """`codex:gpt-6-luna` 슬롯의 현재 활성 토글 값을 반환한다."""
+    """`codex:gpt-6-luna` 슬롯의 현재 활성 토글 값을 반환한다(벤더 잠금 시 무조건 False)."""
+    if is_subscription_vendor_locked("codex"):
+        return False
     if toggle_override is not None:
         return bool(toggle_override)
     env_map = os.environ if environ is None else environ
@@ -351,7 +413,9 @@ def is_codex_luna_enabled(
 
 
 def set_codex_luna_enabled(enabled: bool) -> SubscriptionModelSpec:
-    """`codex:gpt-6-luna` 레지스트리 슬롯의 활성 토글을 전환한다(코드 변경 없는 토글 API)."""
+    """`codex:gpt-6-luna` 레지스트리 슬롯의 활성 토글을 전환한다(벤더 잠금 시 활성화 차단)."""
+    if enabled and is_subscription_vendor_locked("codex"):
+        require_subscription_mode_unlocked("codex")
     current = SUBSCRIPTION_MODEL_REGISTRY["codex:gpt-6-luna"]
     updated = replace(
         current,
@@ -371,11 +435,11 @@ def resolve_subscription_model(
 ) -> SubscriptionModelSpec:
     """요청된 구독 벤더·모델을 검증하고 활성 레지스트리 명세를 반환한다.
 
-    영구 차단 모델, 미등록 모델, 비활성 보류 슬롯은 호출 0회로 즉시 거부한다.
+    제외 대상 모델, 미등록 모델, 비활성 보류 슬롯은 호출 0회로 즉시 거부한다.
     단건·배치 실행기가 모두 여기서 시작하므로, 앞단 검사가 빠져도 잠금은 여기서 걸린다.
     """
-    require_subscription_mode_unlocked()
     norm_vendor = normalize_subscription_vendor(vendor)
+    require_subscription_mode_unlocked(norm_vendor)
     norm_model = normalize_subscription_model(norm_vendor, model)
 
     excluded, reason = is_permanently_excluded_model(norm_vendor, norm_model)
@@ -398,7 +462,7 @@ def resolve_subscription_model(
     if not effective_enabled:
         raise SubscriptionModelBlockedError(
             f"구독 모드 보류 슬롯({key})이 현재 비활성(enabled=False) 상태입니다. "
-            "시험 E 판정 및 설정 토글 활성화 전에는 호출할 수 없습니다."
+            "잠금 해제 및 설정 토글 활성화 전에는 호출할 수 없습니다."
         )
     return replace(spec, enabled=True, status="ENABLED")
 
@@ -957,7 +1021,7 @@ class VendorUsageSnapshot:
     """특정 구독 벤더의 실시간 남은 주간/5시간 사용량 스냅샷."""
 
     vendor: str
-    source: str  # "vendor_usage_snapshot" | "agy_cli_usage_fallback" | "usage_guard_last_measurement_cache" | "claude_oauth_429_unmeasured"
+    source: str  # "vendor_usage_snapshot" | "agy_cli_usage_fallback" | "claude_oauth_429_unmeasured"
     weekly_remaining_pct: float | None
     five_hour_remaining_pct: float | None
     weekly_reset_at: str | None
@@ -1106,149 +1170,11 @@ def _extract_window_pct_and_reset(window: Any) -> tuple[float | None, str | None
     return pct, reset_str
 
 
-def _parse_iso_utc(raw: str | None) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except (ValueError, TypeError, OverflowError):
-        return None
-
-
-def _parse_measurement_timestamp(raw: Any) -> datetime | None:
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, (int, float)):
-        val = _safe_finite_float(raw)
-        if val is None or val <= 0:
-            return None
-        seconds = val / 1000.0 if val > 1e11 else val
-        try:
-            return datetime.fromtimestamp(seconds, tz=timezone.utc)
-        except (OverflowError, OSError, ValueError, TypeError):
-            return None
-    if isinstance(raw, str):
-        return _parse_iso_utc(raw)
-    return None
-
-
-def _resolve_claude_usage_cache_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
-    env_map = os.environ if environ is None else environ
-    explicit = (env_map.get("MADI_USAGE_LAST_PATH") or "").strip()
-    if explicit:
-        return [Path(explicit)]
-    candidates: list[Path] = []
-    madi_home = (env_map.get("MADI_HOME") or "").strip()
-    if madi_home:
-        candidates.append(Path(madi_home) / ".madi" / "usage-guard.last-measurement.json")
-    candidates.append(Path.home() / ".madi" / "usage-guard.last-measurement.json")
-    deduped: list[Path] = []
-    seen: set[str] = set()
-    for path in candidates:
-        key = str(path).lower()
-        if key not in seen:
-            seen.add(key)
-            deduped.append(path)
-    return deduped
-
-
-def _load_claude_usage_cache(
-    *,
-    environ: Mapping[str, str] | None = None,
-    now_utc: datetime | None = None,
-    ttl_seconds: float = CLAUDE_USAGE_CACHE_TTL_SECONDS,
-) -> VendorUsageSnapshot | None:
-    """`usage-guard.last-measurement.json`에서 미만료·유효한 Claude 주간 잔여량 캐시를 읽는다."""
-    now_dt = (
-        datetime.now(timezone.utc)
-        if now_utc is None
-        else (now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc))
-    )
-    for path in _resolve_claude_usage_cache_paths(environ):
-        try:
-            if not path.is_file():
-                continue
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError, TypeError, OverflowError, RecursionError, json.JSONDecodeError):
-            continue
-        if not isinstance(payload, Mapping):
-            continue
-        providers = payload.get("providers")
-        if not isinstance(providers, Mapping):
-            continue
-        entry = providers.get("claude")
-        if not isinstance(entry, Mapping):
-            continue
-        if "ok" in entry:
-            if entry.get("ok") is not True:
-                continue
-        elif entry.get("measurement") != "measured":
-            continue
-
-        windows = entry.get("windows")
-        if not isinstance(windows, Mapping):
-            continue
-        weekly_pct, weekly_reset = _extract_window_pct_and_reset(windows.get("seven"))
-        if weekly_pct is None or not math.isfinite(weekly_pct) or not (0.0 <= weekly_pct <= 100.0):
-            continue
-        if weekly_reset is None:
-            raw_entry_reset = entry.get("resetAt")
-            weekly_reset = str(raw_entry_reset).strip() if isinstance(raw_entry_reset, str) and raw_entry_reset.strip() else None
-        reset_dt = _parse_iso_utc(weekly_reset)
-        if reset_dt is None or reset_dt <= now_dt:
-            continue
-
-        measured_at_obj = payload.get("measuredAt")
-        raw_measured: Any = None
-        if isinstance(measured_at_obj, Mapping):
-            raw_measured = measured_at_obj.get("claude")
-        elif measured_at_obj is not None:
-            raw_measured = measured_at_obj
-        if raw_measured is None:
-            raw_measured = (
-                entry.get("measuredAt")
-                or entry.get("queriedAt")
-                or payload.get("ts")
-                or payload.get("updatedAt")
-            )
-        if raw_measured is None:
-            continue
-        measured_dt = _parse_measurement_timestamp(raw_measured)
-        if measured_dt is None:
-            continue
-        elapsed = (now_dt - measured_dt).total_seconds()
-        if elapsed < 0 or elapsed > float(ttl_seconds):
-            continue
-
-        five_pct, five_reset = _extract_window_pct_and_reset(windows.get("five"))
-        if five_reset is not None:
-            five_reset_dt = _parse_iso_utc(five_reset)
-            if five_reset_dt is not None and five_reset_dt <= now_dt:
-                five_pct, five_reset = None, None
-
-        return VendorUsageSnapshot(
-            vendor="claude",
-            source="usage_guard_last_measurement_cache",
-            weekly_remaining_pct=weekly_pct,
-            five_hour_remaining_pct=five_pct,
-            weekly_reset_at=weekly_reset,
-            five_hour_reset_at=five_reset,
-            unmeasured_reason=None,
-        )
-    return None
-
-
 def fetch_subscription_vendor_usage(
     vendor: str,
     *,
     snapshot_fn: Callable[[], dict[str, Any]] | None = None,
     agy_cli_fn: Callable[[], dict[str, Any]] | None = None,
-    environ: Mapping[str, str] | None = None,
-    now_utc: datetime | None = None,
-    cache_ttl_seconds: float = CLAUDE_USAGE_CACHE_TTL_SECONDS,
 ) -> VendorUsageSnapshot:
     """실시간 구독 잔여량 조회(tools/vendor_usage.py 우선 + AGY CLI 폴백 + Claude 429 내성)."""
     norm_vendor = normalize_subscription_vendor(vendor)
@@ -1297,13 +1223,6 @@ def fetch_subscription_vendor_usage(
     if not isinstance(entry, Mapping) or entry.get("ok") is not True:
         reason = entry.get("reason") if isinstance(entry, Mapping) else None
         if norm_vendor == "claude" and reason in {"rate_limited", "window_unclassifiable"}:
-            cached = _load_claude_usage_cache(
-                environ=environ,
-                now_utc=now_utc,
-                ttl_seconds=cache_ttl_seconds,
-            )
-            if cached is not None:
-                return cached
             return VendorUsageSnapshot(
                 vendor="claude",
                 source="claude_oauth_429_unmeasured",
@@ -1335,6 +1254,22 @@ def fetch_subscription_vendor_usage(
     )
 
 
+def resolve_effective_subscription_critic_policy(
+    spec: SubscriptionModelSpec,
+    critic_policy: str,
+) -> tuple[str, str | None]:
+    """구독 모델별 실효 검수 정책을 정규화한다.
+
+    `codex` / `codex:gpt-6-luna`는 `same_vendor` 크리틱을 금지하고
+    무료 Flash 검수(`high_quality_flash`)로 전환한다.
+    """
+    if critic_policy not in VALID_SUBSCRIPTION_CRITIC_POLICIES:
+        raise SubscriptionModeError(f"알 수 없는 구독 검수 정책입니다: {critic_policy!r}")
+    if (spec.key == "codex:gpt-6-luna" or spec.vendor == "codex") and critic_policy == "same_vendor":
+        return "high_quality_flash", "same_vendor"
+    return critic_policy, None
+
+
 def estimate_single_note(
     source_chars: int,
     spec: SubscriptionModelSpec,
@@ -1344,8 +1279,9 @@ def estimate_single_note(
     include_writer: bool = True,
 ) -> dict[str, Any]:
     """노트 1편의 쓰기+검수(또는 검수 전용) 예상 토큰·주간 감소(%p)·소요 시간을 산출한다."""
-    if critic_policy not in VALID_SUBSCRIPTION_CRITIC_POLICIES:
-        raise SubscriptionModeError(f"알 수 없는 구독 검수 정책입니다: {critic_policy!r}")
+    effective_policy, _converted_from = resolve_effective_subscription_critic_policy(
+        spec, critic_policy
+    )
     chars = max(0, int(source_chars))
     effective_bytes = max(0, int(source_bytes)) if source_bytes is not None else chars
     prof = spec.estimation
@@ -1359,12 +1295,6 @@ def estimate_single_note(
         writer_in = 0
         writer_out = 0
         writer_sec = 0.0
-    elif spec.key == "codex:gpt-6-luna":
-        # M5+M6 2회 쓰기 호출(Call 1 초안 + Call 2 원문 대조 교정) 합산 반영
-        writer_calls_per_note = 2
-        writer_in = int(math.ceil(base_writer_in * 2.15))
-        writer_out = min(prof.out_cap * 2, int(math.ceil(base_writer_out * 2.0)))
-        writer_sec = round(base_writer_sec * 2.0, 1)
     else:
         writer_calls_per_note = 1
         writer_in = base_writer_in
@@ -1375,24 +1305,23 @@ def estimate_single_note(
     critic_in = 0
     critic_out = 0
     critic_sec = 0.0
-    if critic_policy == "same_vendor":
-        # note_harness.LONG_NOTE_SPLIT_MIN_SOURCE_BYTES 기준:
-        # >100KB && 노트 >=14,000자는 최대 4회(long_note_4slice) 분할되므로,
-        # 사전 예상치는 노트 길이 예측에 기대지 않고 >100KB=최대 4회로 보수적 상한을 맞춘다.
-        # <=100KB는 agy=2회(장문 14k+ long_note_2slice 대응), 타 벤더=1회(기존 호환).
-        if spec.vendor == "agy":
-            critic_calls_per_note = (
-                LONG_DOC_SPLIT_CRITIC_MAX_SLICES
-                if effective_bytes > LONG_NOTE_SPLIT_MIN_SOURCE_BYTES
-                else 2
-            )
-        else:
-            critic_calls_per_note = (
-                LONG_DOC_SPLIT_CRITIC_MAX_SLICES
-                if effective_bytes > LONG_NOTE_SPLIT_MIN_SOURCE_BYTES
-                else 1
-            )
+    if effective_policy == "same_vendor":
         estimated_note_chars = int(round(base_writer_out * 1.4))
+        # >100KB는 노트 길이 예측에 기대지 않고 보수적 상한 4회(long_note_4slice)를 유지하고,
+        # <=100KB는 예상 노트 길이로 resolve_critic_split_plan(60KB·10,000자 또는 단독 14,000자 -> 4회)을 따른다.
+        # 분할 비해당 시 기존 호환대로 agy=2회, 타 벤더=1회.
+        if effective_bytes > LONG_NOTE_SPLIT_MIN_SOURCE_BYTES:
+            critic_calls_per_note = LONG_DOC_SPLIT_CRITIC_MAX_SLICES
+        else:
+            split_triggered, split_max_slices, _split_reason = resolve_critic_split_plan(
+                split_enabled=True,
+                source_bytes=effective_bytes,
+                note_chars=estimated_note_chars,
+            )
+            if split_triggered:
+                critic_calls_per_note = split_max_slices
+            else:
+                critic_calls_per_note = 2 if spec.vendor == "agy" else 1
         if critic_calls_per_note == 1:
             critic_chars = chars + estimated_note_chars + 2_500
             critic_in = int(math.ceil(prof.in_base + prof.in_per_char * critic_chars))
@@ -1419,7 +1348,7 @@ def estimate_single_note(
     conditional_repair_in = 0
     conditional_repair_out = 0
     conditional_repair_drop = 0.0
-    if include_writer and spec.vendor == "agy" and critic_policy != "none":
+    if include_writer and spec.vendor == "agy" and effective_policy != "none":
         repair_chars = chars + int(base_writer_out * 1.4) + 1_500
         conditional_repair_in = int(math.ceil(prof.in_base + prof.in_per_char * repair_chars))
         conditional_repair_out = base_writer_out
@@ -1431,7 +1360,7 @@ def estimate_single_note(
     return {
         "source_chars": chars,
         "source_bytes": effective_bytes,
-        "critic_policy": critic_policy,
+        "critic_policy": effective_policy,
         "writer_calls_per_note": writer_calls_per_note,
         "critic_calls_per_note": critic_calls_per_note,
         "writer_input_tokens": writer_in,
@@ -1461,6 +1390,9 @@ def estimate_subscription_run(
     """단건 또는 일괄 구독 실행 전 사전 예상치 요약(편당 + 합계 + 실시간 잔여량)을 생성한다."""
     if not source_chars_list:
         raise SubscriptionModeError("예상치를 산출할 입력 항목이 0건입니다.")
+    effective_policy, _converted_from = resolve_effective_subscription_critic_policy(
+        spec, critic_policy
+    )
     if source_bytes is None:
         bytes_list: list[int | None] = [None] * len(source_chars_list)
     elif isinstance(source_bytes, int) and not isinstance(source_bytes, bool):
@@ -1475,7 +1407,7 @@ def estimate_subscription_run(
         estimate_single_note(
             chars,
             spec,
-            critic_policy=critic_policy,
+            critic_policy=effective_policy,
             source_bytes=sb,
             include_writer=include_writer,
         )
@@ -1497,7 +1429,7 @@ def estimate_subscription_run(
         "vendor": spec.vendor,
         "model": spec.dispatch_model,
         "registry_key": spec.key,
-        "critic_policy": critic_policy,
+        "critic_policy": effective_policy,
         "writer_calls_per_note": writer_calls_per_note,
         "critic_calls_per_note": critic_calls_per_note,
         "note_count": note_count,
@@ -1546,14 +1478,17 @@ def format_subscription_estimate(estimate: Mapping[str, Any]) -> str:
     writer_calls = 1 if raw_wc is None else int(raw_wc)
     critic_calls = int(estimate.get("critic_calls_per_note", 0) or 0)
     basis_parts = ["검수 전용 기준" if writer_calls == 0 else "쓰기+검수 합산 기준"]
-    if writer_calls == 2:
-        basis_parts.append("M5+M6 2회 쓰기 호출 포함")
     if critic_calls > 1:
         basis_parts.append(f"분할 검수 최대 {critic_calls}회 포함")
     call_basis = ", ".join(basis_parts)
+    model_display = format_model_display_label(
+        str(estimate["vendor"]),
+        str(estimate["model"]),
+        model_reported=str(estimate.get("model_reported") or "none"),
+    )
     lines = [
         "[구독 모드 실행 전 예상치 — 사용자 승인 필요]",
-        f"  - 벤더 / 모델: {estimate['vendor']} / {estimate['model']} (검수 정책: {estimate['critic_policy']})",
+        f"  - 벤더 / 모델: {estimate['vendor']} / {model_display} (검수 정책: {estimate['critic_policy']})",
         f"  - 대상 편 수: {estimate['note_count']}편 ({call_basis})",
         f"  - 편당 평균 예상 토큰: 입력 {estimate['per_note_avg_input_tokens']:,} / 출력 {estimate['per_note_avg_output_tokens']:,}",
         f"  - 합계 예상 토큰: 입력 {estimate['input_tokens']:,} / 출력 {estimate['output_tokens']:,}",
@@ -1722,22 +1657,25 @@ def build_usage_comparison(
 
     after_weekly = usage_after.weekly_remaining_pct if usage_after is not None else None
     before_weekly = usage_before.weekly_remaining_pct
-    before_source = usage_before.source
-    after_source = usage_after.source if usage_after is not None else None
-    uses_cached_snapshot = (
-        before_source == "usage_guard_last_measurement_cache"
-        or after_source == "usage_guard_last_measurement_cache"
-    )
-    if (
-        not uses_cached_snapshot
-        and before_weekly is not None
-        and after_weekly is not None
-    ):
+    if before_weekly is not None and after_weekly is not None:
         weekly_drop_actual: float | None = round(max(0.0, before_weekly - after_weekly), 2)
     else:
         weekly_drop_actual = None
 
+    # agy 영수증은 백엔드 실측 모델명 보고가 없어 「요청한 모델」로 구분한다.
+    model_label_kind = "observed"
+    if norm_vendor == "agy":
+        any_observed = any(
+            str(r.get("model_reported") or "").strip().lower() == "observed"
+            for r in receipts
+            if isinstance(r, Mapping)
+        )
+        if not any_observed:
+            model_label_kind = "requested"
+
     return {
+        "vendor": norm_vendor,
+        "model_label_kind": model_label_kind,
         "estimate": {
             "input_tokens": int(estimate["input_tokens"]),
             "output_tokens": int(estimate["output_tokens"]),
@@ -1777,8 +1715,6 @@ def format_usage_comparison(comparison: Mapping[str, Any]) -> str:
     rem_before_val = act.get("remaining_weekly_pct_before")
     if rem_before_val is not None:
         rem_before = f"{float(rem_before_val):.2f}%"
-        if act.get("usage_source_before") == "usage_guard_last_measurement_cache":
-            rem_before += "(캐시 참고)"
     else:
         rem_before = (
             "미측정(OAuth 429)"
@@ -1788,16 +1724,19 @@ def format_usage_comparison(comparison: Mapping[str, Any]) -> str:
     rem_after_val = act.get("remaining_weekly_pct_after")
     if rem_after_val is not None:
         rem_after = f"{float(rem_after_val):.2f}%"
-        if act.get("usage_source_after") == "usage_guard_last_measurement_cache":
-            rem_after += "(캐시 참고)"
     else:
         rem_after = (
             "미측정(OAuth 429)"
             if act.get("usage_source_after") == "claude_oauth_429_unmeasured"
             else "미측정"
         )
+    model_label_note = (
+        " (요청한 모델 기준 — 백엔드 실측 모델 미보고)"
+        if comparison.get("model_label_kind") == "requested"
+        else ""
+    )
     lines = [
-        "[구독 모드 예상 vs 실사용량 비교]",
+        f"[구독 모드 예상 vs 실사용량 비교{model_label_note}]",
         f"  - 입력 토큰: 예상 {est['input_tokens']:,} | 실측 {in_act}",
         f"  - 출력 토큰: 예상 {est['output_tokens']:,} | 실측 {out_act}",
         f"  - 주간 잔여 변화: 예상 -{est['weekly_quota_drop_pct']:.2f}%p | 실측 {drop_act} ({rem_before} -> {rem_after})",
@@ -2143,3 +2082,563 @@ def sanitize_prompt_boilerplate_leaks(markdown_text: str) -> str:
         if phrase in cleaned:
             cleaned = cleaned.replace(phrase, "원문에 세부 설명 없음")
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Codex 구독 잠금 보존 구현: 무료 Flash 보수적 3열 STT 교정표 + Luna 1회 쓰기
+# ---------------------------------------------------------------------------
+
+# 전사 오인식 3열 교정표 추출 전용 무료 Flash 체인(무료 Helium/Hydrogen/Flash-Lite/codex/sol/terra 금지).
+STT_CORRECTION_TABLE_EXTRACTOR_CHAIN: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+)
+
+_STT_BOLD_FRAG_RE = re.compile(r"\*\*(.+?)\*\*")
+_STT_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_STT_AMBIGUOUS_WORD_RE = re.compile(r"(?<![가-힣])(?:또는|추정|판단\s*불가|아마도?)(?![가-힣])")
+_STT_TRAILING_ETC_RE = re.compile(r"(?:(?:\s|,|·|…)등|등등)\s*$")
+_STT_TIMESTAMP_T_RE = re.compile(r"\[t=\d+(?:\.\d+)?s?\]", re.IGNORECASE)
+_STT_NUM_UNIT_RE = re.compile(
+    r"(\d+(?:,\d+)*(?:\.\d+)?)\s*"
+    r"((?:천억|백억|십억|억)(?:\s*(?:달러|불|원|명|개|건))?"
+    r"|(?:천만|백만|십만|만)(?:\s*(?:달러|불|원|명|개|건))?"
+    r"|(?:천|백)(?:\s*(?:달러|불|원|명|개|건))?"
+    r"|달러|불|원|명|개|건|%|년도?|시간|분|초|배)"
+)
+_STT_RAW_NUMBER_RE = re.compile(r"\d+(?:,\d+)*(?:\.\d+)?")
+_STT_YEAR_4DIGIT_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_STT_UPPER_TICKER_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{3,5}(?![A-Za-z0-9])")
+
+_STT_BASE_SCALES: tuple[tuple[str, str, Decimal, int], ...] = (
+    ("천억", "cheoneok", Decimal(100_000_000_000), 10),
+    ("백억", "baekeok", Decimal(10_000_000_000), 9),
+    ("십억", "sipeok", Decimal(1_000_000_000), 8),
+    ("억", "eok", Decimal(100_000_000), 7),
+    ("천만", "cheonman", Decimal(10_000_000), 6),
+    ("백만", "baekman", Decimal(1_000_000), 5),
+    ("십만", "sipman", Decimal(100_000), 4),
+    ("만", "man", Decimal(10_000), 3),
+    ("천", "cheon", Decimal(1_000), 2),
+    ("백", "baek", Decimal(100), 1),
+    ("", "base", Decimal(1), 0),
+)
+_STT_SCALE_SUFFIX_SPECS: tuple[tuple[str, str], ...] = (
+    ("원", "won"),
+    ("달러", "foreign"),
+    ("불", "foreign"),
+    ("명", "count_myeong"),
+    ("개", "count_gae"),
+    ("건", "count_geon"),
+)
+_STT_UNIT_CLASSES: dict[str, str] = {
+    "%": "percent",
+    "년": "year",
+    "년도": "year",
+    "시간": "duration",
+    "분": "duration",
+    "초": "duration",
+    "배": "multiplier",
+}
+_STT_SCALE_MULTIPLIERS: dict[str, tuple[Decimal, int]] = {}
+_STT_SCALE_SLUGS: dict[str, str] = {}
+_STT_SCALE_DOMAINS: dict[str, str] = {}
+_STT_SCALE_HAS_EXPLICIT_UNIT: dict[str, bool] = {}
+_STT_CLASS_DOMAINS: dict[str, str] = {}
+for _prefix, _slug, _mult, _rank in _STT_BASE_SCALES:
+    if _prefix:
+        _prefix_cls = "won_eok" if _prefix == "억" else f"scale_{_slug}"
+        _STT_SCALE_MULTIPLIERS[_prefix] = (_mult, _rank)
+        _STT_SCALE_SLUGS[_prefix] = _slug
+        _STT_SCALE_DOMAINS[_prefix] = "won"
+        _STT_SCALE_HAS_EXPLICIT_UNIT[_prefix] = False
+        _STT_UNIT_CLASSES[_prefix] = _prefix_cls
+        _STT_CLASS_DOMAINS[_prefix_cls] = "won"
+    for _suffix, _domain in _STT_SCALE_SUFFIX_SPECS:
+        _tok = f"{_prefix}{_suffix}"
+        _tok_cls = f"{_domain}_{_slug}"
+        _STT_SCALE_MULTIPLIERS[_tok] = (_mult, _rank)
+        _STT_SCALE_SLUGS[_tok] = _slug
+        _STT_SCALE_DOMAINS[_tok] = _domain
+        _STT_SCALE_HAS_EXPLICIT_UNIT[_tok] = True
+        _STT_UNIT_CLASSES[_tok] = _tok_cls
+        _STT_CLASS_DOMAINS[_tok_cls] = _domain
+_STT_SYNONYM_UNIT_CLASSES = frozenset(
+    {"year"} | {f"foreign_{slug}" for _prefix, slug, _mult, _rank in _STT_BASE_SCALES}
+)
+_STT_EMPTY_MARKERS = frozenset({"", "없음", "-", "—", "none", "n/a"})
+_STT_YEAR_CLAUSE_BOUNDARIES = frozenset({"\n", ".", "!", "?"})
+_STT_YEAR_LOCAL_WINDOW_CHARS = 30
+
+
+def build_stt_3col_table_system_prompt() -> str:
+    """무료 Flash 전용 보수적 3열 STT 교정표 추출 시스템 프롬프트를 반환한다."""
+    return (
+        "# 보수적 3열 STT 교정표 추출기\n\n"
+        "당신은 전사 원문에서 명백한 음성인식(STT) 오인식만 골라 **3열 마크다운 표**로 정리하는 도구입니다.\n\n"
+        "## 출력 형식 (절대 규칙)\n"
+        "- **바꿔 쓸 말만 담는 아래 3열 표만 출력**하십시오. 앞뒤 설명·인사·코드펜스·추가 열(4열 이상)을 절대 쓰지 마십시오.\n"
+        "| 원문 오인식 표현 | 고친 말 | 확실도 |\n"
+        "| --- | --- | --- |\n"
+        "- 확실히 바꿀 항목이 하나도 없으면 표 본문 행을 억지로 만들지 말고 헤더만 두거나 빈 응답으로 끝내십시오.\n\n"
+        "## 보수적 판정 원칙\n"
+        "1. **확정 항목만 기록**: 앞뒤 문맥·반복 등장·해당 분야의 명백한 표준 표기로 **확실하게 확인되는 것만** `확정`으로 적습니다.\n"
+        "2. **원문 유지 우선**: 근거가 약하거나 추측에 기대는 표현, 애매한 유사 발음, 문맥상 멀쩡한 단어는 표에 넣지 않고 원문 그대로 둡니다. `불확실` 추측 후보도 억지로 생성하지 마십시오.\n"
+        "3. **외부 지식 혼입 금지**: 원문에 없는 다른 모델명·요금제·플랜명·브랜드 접두사·외부 수치를 끌어오지 마십시오.\n"
+        "4. **수치·연도·단위·티커 보호**: 연도·수치·퍼센트·화폐 단위·종목 티커는 원문 내 명확한 반복이나 모순 근거 없이는 절대 바꾸지 마십시오.\n"
+        "5. **단일 확정 표기**: `고친 말`에는 물음표(`?`), 슬래시(`/`), `또는`, `추정`, `판단 불가`, `아마`, 말미 `등` 같은 복수 후보나 모호한 표현을 쓰지 마십시오."
+    )
+
+
+def _clean_stt_cell_text(value: str) -> str:
+    """표 셀의 마크다운 강조·따옴표·백틱·중복 공백을 제거한다."""
+    cleaned = value.replace("**", "").replace("__", "").replace("`", "").strip()
+    cleaned = cleaned.strip("\"'“”‘’").strip()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _normalize_for_stt_match(value: str) -> str:
+    """공백·대소문자 차이를 없애 원문 근거 대조에 사용한다."""
+    return re.sub(r"\s+", "", value).casefold()
+
+
+def _extract_stt_raw_fragments(raw_expr: str) -> list[str]:
+    """`원문 오인식 표현` 셀에서 핵심 대조 구절(`**...**` 강조 또는 `/` 분리 조각)을 뽑는다."""
+    bold_frags = [_clean_stt_cell_text(m) for m in _STT_BOLD_FRAG_RE.findall(raw_expr)]
+    bold_frags = [f for f in bold_frags if f]
+    if bold_frags:
+        return bold_frags
+    if "/" in raw_expr:
+        parts = [_clean_stt_cell_text(p) for p in raw_expr.split("/")]
+        parts = [p for p in parts if p]
+        if parts:
+            return parts
+    single = _clean_stt_cell_text(raw_expr)
+    return [single] if single else []
+
+
+def _parse_stt_table_rows(raw_md: str) -> tuple[list[tuple[str, str, str]], int]:
+    """코드펜스·앞뒤 산문을 무시하고 3열 이상의 표 본문 행만 절단해 추출한다."""
+    rows: list[tuple[str, str, str]] = []
+    truncated_extra_cols = 0
+    for raw_line in raw_md.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("```") or "|" not in line:
+            continue
+        inner = line.strip("|")
+        cells = [cell.strip() for cell in inner.split("|")]
+        if len(cells) < 3:
+            continue
+        if len(cells) > 3:
+            truncated_extra_cols += 1
+        c0, c1, c2 = cells[0], cells[1], cells[2]
+        if all(_STT_SEP_CELL_RE.fullmatch(c.replace(" ", "")) for c in (c0, c1, c2)):
+            continue
+        h0 = _clean_stt_cell_text(c0)
+        h1 = _clean_stt_cell_text(c1)
+        h2 = _clean_stt_cell_text(c2)
+        if ("원문" in h0 and "오인식" in h0) or h1 == "고친 말" or h2 == "확실도":
+            continue
+        rows.append((c0, c1, c2))
+    return rows, truncated_extra_cols
+
+
+def _strip_stt_non_prose(text: str) -> str:
+    """STT 수치/연도/단위 대조 전 HTML 주석·URL·SSH·전사 타임스탬프를 제거한다."""
+    cleaned = _M6_HTML_COMMENT_RE.sub(" ", text)
+    cleaned = _M6_URL_RE.sub(" ", cleaned)
+    cleaned = _M6_SSH_RE.sub(" ", cleaned)
+    cleaned = _M6_TIMESTAMP_RE.sub(" ", cleaned)
+    cleaned = _STT_TIMESTAMP_T_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _iter_stt_num_unit_with_domain(text: str) -> list[tuple[str, str, str, Decimal | None, str | None]]:
+    """텍스트에서 `(숫자, 압축 단위, 단위 계급, 배수 환산값, 도메인)` 목록을 추출한다.
+
+    `"2억 3천만 달러"`처럼 무단위 배수 뒤에 명시 단위(달러/불/명/개/건)가 바로 이어지면
+    같은 구간의 앞선 배수 토큰에도 말미 도메인·배수 슬러그 계급을 전파해 원화 집합 오염을 막는다.
+    """
+    raw_items: list[tuple[str, str, str, int, int, Decimal | None, str | None, bool, int]] = []
+    for match in _STT_NUM_UNIT_RE.finditer(text):
+        num_norm = match.group(1).replace(",", "")
+        unit_compact = re.sub(r"\s+", "", match.group(2))
+        unit_cls = _STT_UNIT_CLASSES.get(unit_compact)
+        if not unit_cls:
+            continue
+        scale_info = _STT_SCALE_MULTIPLIERS.get(unit_compact)
+        if scale_info is not None:
+            mult, rank = scale_info
+            scaled: Decimal | None = Decimal(num_norm) * mult
+            domain: str | None = _STT_SCALE_DOMAINS[unit_compact]
+            has_unit = _STT_SCALE_HAS_EXPLICIT_UNIT[unit_compact]
+        else:
+            rank = -1
+            scaled = None
+            domain = None
+            has_unit = False
+        raw_items.append(
+            (num_norm, unit_compact, unit_cls, match.start(), match.end(), scaled, domain, has_unit, rank)
+        )
+
+    resolved: list[tuple[str, str, str, Decimal | None, str | None]] = []
+    idx = 0
+    total = len(raw_items)
+    while idx < total:
+        item = raw_items[idx]
+        if item[5] is None:
+            resolved.append((item[0], item[1], item[2], None, None))
+            idx += 1
+            continue
+        run = [item]
+        j = idx + 1
+        while j < total:
+            prev = run[-1]
+            cur = raw_items[j]
+            if (
+                cur[5] is not None
+                and not prev[7]
+                and not text[prev[4] : cur[3]].strip()
+                and cur[8] < prev[8]
+            ):
+                run.append(cur)
+                j += 1
+            else:
+                break
+        target_domain = run[-1][6]
+        for r_item in run:
+            if target_domain is not None and target_domain != "won":
+                eff_cls = f"{target_domain}_{_STT_SCALE_SLUGS[r_item[1]]}"
+            else:
+                eff_cls = r_item[2]
+            resolved.append((r_item[0], r_item[1], eff_cls, r_item[5], target_domain))
+        idx = j
+    return resolved
+
+
+def _extract_stt_num_unit_pairs(text: str) -> list[tuple[str, str, str]]:
+    """텍스트에서 `(정규화 숫자, 압축 단위, 단위 계급)` 목록을 추출한다."""
+    return [
+        (num_norm, unit_compact, unit_cls)
+        for num_norm, unit_compact, unit_cls, _scaled, _domain in _iter_stt_num_unit_with_domain(text)
+    ]
+
+
+def _extract_stt_scale_abs_values(
+    text: str,
+) -> tuple[set[Decimal], set[Decimal], set[tuple[str, Decimal]]]:
+    """한글·혼합 배수 금액·외화·비화폐 수량을 세 개의 정확한 십진 절대값 집합으로 엄격 분리한다.
+
+    반환: `(won_money_values, foreign_money_values, count_values)`
+    """
+    won_money_values: set[Decimal] = set()
+    foreign_money_values: set[Decimal] = set()
+    count_values: set[tuple[str, Decimal]] = set()
+
+    def _record(domain: str, value: Decimal) -> None:
+        if domain == "won":
+            won_money_values.add(value)
+        elif domain == "foreign":
+            foreign_money_values.add(value)
+        elif domain.startswith("count_"):
+            count_values.add((domain, value))
+
+    run_items: list[tuple[Decimal, str, bool, int, int, int]] = []
+
+    def _flush_run() -> None:
+        if not run_items:
+            return
+        target_domain = run_items[-1][1]
+        running_sum = Decimal(0)
+        for pos, (scaled, _item_domain, _has_unit, _start, _end, _rank) in enumerate(run_items):
+            _record(target_domain, scaled)
+            running_sum += scaled
+            if pos > 0:
+                _record(target_domain, running_sum)
+        run_items.clear()
+
+    for match in _STT_NUM_UNIT_RE.finditer(text):
+        unit_compact = re.sub(r"\s+", "", match.group(2))
+        scale_info = _STT_SCALE_MULTIPLIERS.get(unit_compact)
+        if scale_info is None:
+            _flush_run()
+            continue
+        mult, rank = scale_info
+        domain = _STT_SCALE_DOMAINS[unit_compact]
+        has_unit = _STT_SCALE_HAS_EXPLICIT_UNIT[unit_compact]
+        scaled = Decimal(match.group(1).replace(",", "")) * mult
+        continues_run = (
+            bool(run_items)
+            and not run_items[-1][2]
+            and not text[run_items[-1][4] : match.start()].strip()
+            and rank < run_items[-1][5]
+        )
+        if not continues_run:
+            _flush_run()
+        run_items.append((scaled, domain, has_unit, match.start(), match.end(), rank))
+    _flush_run()
+    return won_money_values, foreign_money_values, count_values
+
+
+def _is_stt_year_grounded_locally(
+    year_tok: str,
+    fragments: Sequence[str],
+    source_prose: str,
+    *,
+    raw_clean: str = "",
+    raw_years: set[str] | frozenset[str] = frozenset(),
+    require_year_unit: bool = True,
+) -> bool:
+    """새 4자리 연도가 `raw` 인접 문맥(동일 문장/±30자)에 실제로 존재하는지 확인한다."""
+    if raw_years:
+        year_frags = [
+            frag
+            for frag in fragments
+            if any(ry in _STT_YEAR_4DIGIT_RE.findall(frag) for ry in raw_years)
+        ]
+        search_frags: Sequence[str] = (
+            year_frags if year_frags else ([raw_clean] if raw_clean else fragments)
+        )
+    else:
+        search_frags = fragments
+
+    for frag in search_frags:
+        compact_frag = re.sub(r"\s+", "", frag)
+        if not compact_frag:
+            continue
+        frag_pat = r"\s*".join(re.escape(ch) for ch in compact_frag)
+        for m in re.finditer(frag_pat, source_prose, re.IGNORECASE):
+            left = m.start()
+            left_limit = max(0, m.start() - _STT_YEAR_LOCAL_WINDOW_CHARS)
+            while left > left_limit and source_prose[left - 1] not in _STT_YEAR_CLAUSE_BOUNDARIES:
+                left -= 1
+            right = m.end()
+            right_limit = min(len(source_prose), m.end() + _STT_YEAR_LOCAL_WINDOW_CHARS)
+            while right < right_limit and source_prose[right] not in _STT_YEAR_CLAUSE_BOUNDARIES:
+                right += 1
+            window = source_prose[left:right]
+            if require_year_unit:
+                if any(
+                    num_norm == year_tok and unit_cls == "year"
+                    for num_norm, _unit_compact, unit_cls in _extract_stt_num_unit_pairs(window)
+                ):
+                    return True
+            elif year_tok in _STT_YEAR_4DIGIT_RE.findall(window):
+                return True
+    return False
+
+
+def filter_conservative_3col_stt_table(raw_md: str, source_text: str) -> tuple[str, dict[str, Any]]:
+    """무료 Flash가 만든 교정표를 순수 Python 결정적 규칙으로 정제해 안전한 3열 표만 남긴다."""
+    stats: dict[str, Any] = {
+        "input_rows": 0,
+        "kept_rows": 0,
+        "dropped_uncertain": 0,
+        "dropped_duplicate_or_noop": 0,
+        "dropped_ambiguous": 0,
+        "dropped_ungrounded_raw": 0,
+        "dropped_ungrounded_number": 0,
+        "dropped_unit_flip": 0,
+        "dropped_ungrounded_ticker": 0,
+        "truncated_extra_cols": 0,
+    }
+    if not raw_md or not raw_md.strip():
+        return "", stats
+
+    rows, extra_cols = _parse_stt_table_rows(raw_md)
+    stats["truncated_extra_cols"] = extra_cols
+    stats["input_rows"] = len(rows)
+    if not rows:
+        return "", stats
+
+    source_raw_no_space = _normalize_for_stt_match(source_text)
+    source_prose = _strip_stt_non_prose(source_text)
+    source_num_set = {m.replace(",", "") for m in _STT_RAW_NUMBER_RE.findall(source_prose)}
+    source_pairs = _extract_stt_num_unit_pairs(source_prose)
+    source_pair_set = set(source_pairs)
+    source_pair_cls_set = {
+        (num_norm, unit_cls)
+        for num_norm, _unit_compact, unit_cls in source_pairs
+    }
+    won_money_values, foreign_money_values, count_values = _extract_stt_scale_abs_values(
+        source_prose
+    )
+
+    seen_raw: set[str] = set()
+    kept_rows: list[tuple[str, str]] = []
+
+    for raw_expr, fix_expr, certainty_expr in rows:
+        certainty = _clean_stt_cell_text(certainty_expr)
+        if certainty != "확정":
+            stats["dropped_uncertain"] += 1
+            continue
+
+        raw_clean = _clean_stt_cell_text(raw_expr)
+        fix_clean = _clean_stt_cell_text(fix_expr)
+        raw_norm = _normalize_for_stt_match(raw_clean)
+        fix_norm = _normalize_for_stt_match(fix_clean)
+        if (
+            raw_clean.casefold() in _STT_EMPTY_MARKERS
+            or fix_clean.casefold() in _STT_EMPTY_MARKERS
+            or raw_norm == fix_norm
+        ):
+            stats["dropped_duplicate_or_noop"] += 1
+            continue
+
+        if (
+            "?" in fix_clean
+            or "/" in fix_clean
+            or _STT_AMBIGUOUS_WORD_RE.search(fix_clean)
+            or _STT_TRAILING_ETC_RE.search(fix_clean)
+        ):
+            stats["dropped_ambiguous"] += 1
+            continue
+
+        fragments = _extract_stt_raw_fragments(raw_expr)
+        if not fragments or not any(_normalize_for_stt_match(f) in source_raw_no_space for f in fragments):
+            stats["dropped_ungrounded_raw"] += 1
+            continue
+
+        # 4자리 연도(19xx/20xx) 변경 시 원문 내 raw 인접 문맥에 새 연도가 없으면 차단
+        raw_years = set(_STT_YEAR_4DIGIT_RE.findall(raw_clean))
+        fix_years = set(_STT_YEAR_4DIGIT_RE.findall(fix_clean))
+        new_years = fix_years - raw_years
+        grounded_new_years: set[str] = set()
+        if new_years:
+            year_rejected = False
+            for year_tok in new_years:
+                if year_tok not in source_num_set or not _is_stt_year_grounded_locally(
+                    year_tok,
+                    fragments,
+                    source_prose,
+                    raw_clean=raw_clean,
+                    raw_years=raw_years,
+                ):
+                    stats["dropped_ungrounded_number"] += 1
+                    year_rejected = True
+                    break
+                grounded_new_years.add(year_tok)
+            if year_rejected:
+                continue
+
+        # 동일 유지 (숫자, 단위) 쌍을 소거하고 새로 생기거나 바뀐 숫자/단위/규모만 검증
+        raw_counter = Counter(_extract_stt_num_unit_pairs(raw_clean))
+        fix_counter = Counter(_extract_stt_num_unit_pairs(fix_clean))
+        raw_rem = raw_counter - fix_counter
+        fix_rem = fix_counter - raw_counter
+
+        raw_rem_classes_by_num: dict[str, set[str]] = {}
+        raw_rem_classes: set[str] = set()
+        for r_num_norm, _r_unit_compact, r_cls in raw_rem.elements():
+            raw_rem_classes_by_num.setdefault(r_num_norm, set()).add(r_cls)
+            raw_rem_classes.add(r_cls)
+
+        num_rejected = False
+        for f_num_norm, unit_compact, new_cls in fix_rem.elements():
+            if new_cls == "year" and _STT_YEAR_4DIGIT_RE.fullmatch(f_num_norm):
+                is_same_year_synonym = "year" in raw_rem_classes_by_num.get(f_num_norm, set())
+                is_local_year = (
+                    f_num_norm in grounded_new_years
+                    or is_same_year_synonym
+                    or (
+                        f_num_norm in raw_years
+                        and _is_stt_year_grounded_locally(
+                            f_num_norm,
+                            fragments,
+                            source_prose,
+                            raw_clean=raw_clean,
+                            raw_years=raw_years,
+                        )
+                    )
+                )
+                if is_local_year and (f_num_norm, new_cls) in source_pair_cls_set:
+                    continue
+                if f_num_norm not in source_num_set:
+                    stats["dropped_ungrounded_number"] += 1
+                else:
+                    comparable_old = raw_rem_classes_by_num.get(f_num_norm) or raw_rem_classes
+                    if comparable_old and new_cls not in comparable_old:
+                        stats["dropped_unit_flip"] += 1
+                    else:
+                        stats["dropped_ungrounded_number"] += 1
+                num_rejected = True
+                break
+            if (f_num_norm, unit_compact, new_cls) in source_pair_set:
+                continue
+            if new_cls in _STT_SYNONYM_UNIT_CLASSES and (f_num_norm, new_cls) in source_pair_cls_set:
+                continue
+            scale_info = _STT_SCALE_MULTIPLIERS.get(unit_compact)
+            if scale_info is not None:
+                domain = _STT_CLASS_DOMAINS.get(new_cls)
+                abs_val = Decimal(f_num_norm) * scale_info[0]
+                if domain == "won" and abs_val in won_money_values:
+                    continue
+                if domain == "foreign" and abs_val in foreign_money_values:
+                    continue
+                if domain is not None and domain.startswith("count_") and (domain, abs_val) in count_values:
+                    continue
+            if f_num_norm not in source_num_set:
+                stats["dropped_ungrounded_number"] += 1
+                num_rejected = True
+                break
+            comparable_old = raw_rem_classes_by_num.get(f_num_norm) or raw_rem_classes
+            if comparable_old and new_cls not in comparable_old:
+                stats["dropped_unit_flip"] += 1
+            else:
+                stats["dropped_ungrounded_number"] += 1
+            num_rejected = True
+            break
+        if num_rejected:
+            continue
+
+        # 미근거 영문 대문자 3~5자 티커/약어 교체 차단
+        raw_tickers = set(_STT_UPPER_TICKER_RE.findall(raw_clean))
+        fix_tickers = set(_STT_UPPER_TICKER_RE.findall(fix_clean))
+        new_tickers = fix_tickers - raw_tickers
+        if raw_tickers and new_tickers:
+            ungrounded_ticker = False
+            for tok in new_tickers:
+                if not re.search(
+                    rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])",
+                    source_text,
+                    re.IGNORECASE,
+                ):
+                    ungrounded_ticker = True
+                    break
+            if ungrounded_ticker:
+                stats["dropped_ungrounded_ticker"] += 1
+                continue
+
+        if raw_norm in seen_raw:
+            stats["dropped_duplicate_or_noop"] += 1
+            continue
+        seen_raw.add(raw_norm)
+        kept_rows.append((raw_clean, fix_clean))
+
+    stats["kept_rows"] = len(kept_rows)
+    if not kept_rows:
+        return "", stats
+
+    out_lines = [
+        "| 원문 오인식 표현 | 고친 말 | 확실도 |",
+        "| --- | --- | --- |",
+    ]
+    for raw_clean, fix_clean in kept_rows:
+        out_lines.append(f"| {raw_clean} | {fix_clean} | 확정 |")
+    return "\n".join(out_lines), stats
+
+
+def build_codex_luna_stt_table_addendum() -> str:
+    """보수적 3열 STT 교정표를 보조 참고할 때 `gpt-6-luna` 1회 쓰기에 붙이는 시스템 지침."""
+    return (
+        "## 보수적 3열 STT 교정표 참고 지침\n"
+        "- **원문이 유일한 최종 권위**입니다. 아래 교정표는 보조 참고 자료일 뿐이므로 맹신하지 말고 반드시 원문 문맥과 대조하십시오.\n"
+        "- 원문에 없는 외부 지식(타 모델명·요금제·플랜명·브랜드 접두사·외부 수치 등)을 유입하지 마십시오.\n"
+        "- 교정표의 `확정` 항목 중 실제 원문 오인식으로 확인된 것만 본문에 **괄호 병기 없이** 자연스럽게 반영하십시오.\n"
+        '- 실제 본문 수정에 적용한 짝만 노트 맨 아래 `<!-- stt-normalizations: [{"raw":"원문 오인식","normalized":"고친 말"}] -->` 주석에 기록하십시오.\n'
+        "- 교정표 적용을 이유로 원문의 독립 주제·사례·숫자·조건·예외를 생략하거나 축약하지 마십시오.\n"
+        "- **문체(강의 중계 금지):** 사실·기능·방법·원리·기준·단계·비교 결과는 주어를 바로 세워 직접 서술합니다. "
+        "「~라고 설명했다/소개했다/말했다」, 「시연에서는」, 「화자는/강사는/발표자는」을 습관적으로 붙이지 말고, "
+        "개인 의견·예측·개인 경험·권고, 불확실/어림 수치·화자가 헷갈린다고 밝힌 값, 제3자 전언, 특정 질문자·사례 대상 조언처럼 구분이 꼭 필요한 자리에만 말한 사람을 밝힙니다."
+    )

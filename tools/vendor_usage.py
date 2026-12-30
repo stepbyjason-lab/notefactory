@@ -2,7 +2,7 @@
 
 The bundled Node adapters read only the local Claude/Codex/Grok auth-backed
 usage sources and Antigravity's verified loopback quota RPC.  They are copied
-into NoteFactory so this module never imports or executes Madi at runtime.
+into NoteFactory so this module has no external runtime dependency.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ def _terminate_snapshot_process(proc: subprocess.Popen[Any]) -> None:
 
 
 def snapshot_usage(*, timeout_seconds: float = 25.0) -> dict[str, Any]:
-    """Read usage without Madi dependency; callers decide the failure policy."""
+    """Read usage standalone; callers decide the failure policy."""
     try:
         run_options: dict[str, Any] = {}
         if os.name == "nt":
@@ -160,7 +160,7 @@ def _valid_windows(windows: dict[str, Any] | None) -> tuple[list[dict[str, float
 
 
 def reset_relative_headroom(windows: dict[str, Any] | None) -> float | None:
-    """Madi checkpoint와 같은 pace 기준 여유: ``left - timeLeftRatio``.
+    """리셋 창 대비 pace 기준 여유: ``left - timeLeftRatio``.
 
     값이 낮을수록 현재 잔여량이 리셋까지 남은 시간에 비해 부족하다. 단순 남은
     퍼센트가 아니라 리셋 임박성을 함께 보는 이유다.
@@ -183,7 +183,7 @@ def paid_vendor_usage(snapshot: dict[str, Any], vendor: str) -> float | None:
 def paid_vendor_selectable(snapshot: dict[str, Any], vendor: str) -> bool:
     """잔여량이 실제로 소진된 vendor만 역할 선택에서 제외한다.
 
-    Madi의 pace guard는 큰 라운드를 유예하는 scheduler 기준이다. NoteFactory의
+    pace guard는 큰 작업을 유예하는 scheduler 기준이다. NoteFactory의
     fallback에서는 pace를 hard block으로 쓰면 주간 창 초반에 모든 vendor를
     동시에 배제할 수 있으므로, absolute floor만 선택 불가 기준으로 둔다.
     """

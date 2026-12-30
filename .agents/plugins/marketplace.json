@@ -1,0 +1,21 @@
+{
+  "name": "notefactory",
+  "interface": {
+    "displayName": "NoteFactory"
+  },
+  "plugins": [
+    {
+      "name": "notefactory",
+      "version": "0.1.9",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

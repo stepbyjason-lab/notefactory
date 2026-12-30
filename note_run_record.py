@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 import hashlib
@@ -17,13 +18,17 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 from typing import Any
 
 RUN_RECORD_SCHEMA = "notefactory-run-record/v1"
 RUN_RECORD_SCHEMA_VERSION = 1
-DEFAULT_VAULT_ROOT = Path("D:/SecondBrain")
+DEFAULT_VAULT_ROOT: Path | None = None
+VAULT_INBOX_ENV_KEY = "NOTEFACTORY_VAULT_INBOX"
+VAULT_ROOT_ENV_KEY = "NOTEFACTORY_VAULT_ROOT"
+NOTEFACTORY_HOME_ENV_KEY = "NOTEFACTORY_HOME"
 
 _SAFE_STEM_RE = re.compile(r"[^\w.\-]+", re.UNICODE)
 _LEGACY_LEADING_COMMENT_RE = re.compile(r"\A<!--\r?\n(.*?)\r?\n-->\r?\n?", re.DOTALL)
@@ -33,6 +38,53 @@ class RunRecordError(ValueError):
     """실행 기록 누락·손상·판본 불일치·경로/해시 불일치 예외."""
 
 
+class VaultConfigError(ValueError):
+    """볼트 경로 환경변수·`.env.local` 설정 오류(상대경로·미존재 폴더 등)."""
+
+
+@dataclass(frozen=True)
+class VaultPaths:
+    """해석·검증된 볼트 루트와 인박스 경로."""
+
+    vault_root: Path
+    vault_inbox: Path
+
+
+def get_notefactory_home(environ: Mapping[str, str] | None = None) -> Path:
+    """플러그인 폴더 밖 영속 데이터 홈 경로를 반환한다(기본 `~/.notefactory`)."""
+    env_map = os.environ if environ is None else environ
+    raw = (env_map.get(NOTEFACTORY_HOME_ENV_KEY) or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".notefactory"
+
+
+def resolve_env_file(
+    repo_root: Path | str | None = None,
+    explicit_env_file: Path | str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """`.env.local` 경로를 해석한다.
+
+    우선순위:
+    1. 명시 `explicit_env_file`이 주어지면 그대로 반환(테스트 monkeypatch·명시 지정 호환).
+    2. `<repo_root>/.env.local`이 실재하면 그대로 반환(기존 체크아웃 100% 호환).
+    3. `$NOTEFACTORY_HOME/.env.local`이 실재하면 반환(플러그인 캐시 교체 후 영속).
+    4. 둘 다 없으면 `$NOTEFACTORY_HOME/.env.local`을 반환한다.
+    """
+    if explicit_env_file is not None:
+        return Path(explicit_env_file)
+    base = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parent
+    repo_env = base / ".env.local"
+    if repo_env.is_file():
+        return repo_env
+    home_env = get_notefactory_home(environ) / ".env.local"
+    if home_env.is_file():
+        return home_env
+    return home_env
+
+
 def get_runs_dir(runs_dir: Path | None = None) -> Path:
     """볼트 대상 노트의 외부 실행 기록 저장 폴더를 반환한다."""
     if runs_dir is not None:
@@ -40,6 +92,9 @@ def get_runs_dir(runs_dir: Path | None = None) -> Path:
     env_override = os.environ.get("NOTEFACTORY_RUNS_DIR", "").strip()
     if env_override:
         return Path(env_override)
+    home_override = os.environ.get(NOTEFACTORY_HOME_ENV_KEY, "").strip()
+    if home_override:
+        return Path(home_override).expanduser() / "runs"
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app_data:
         return Path(local_app_data) / "NoteFactory" / "runs"
@@ -57,9 +112,141 @@ def normalize_note_path_key(note_path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(resolved)))
 
 
-def _configured_vault_root() -> Path:
-    env_root = os.environ.get("NOTEFACTORY_VAULT_ROOT", "").strip()
-    return Path(env_root) if env_root else DEFAULT_VAULT_ROOT
+def _read_env_file_values(env_file: Path) -> dict[str, str]:
+    """`.env.local`에서 KEY=VALUE 쌍만 안전하게 읽는다(비밀값 로깅 금지)."""
+    values: dict[str, str] = {}
+    if not env_file.is_file():
+        return values
+    try:
+        raw_text = env_file.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return values
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        else:
+            marker = val.find(" #")
+            if marker >= 0:
+                val = val[:marker].rstrip()
+        if key:
+            values[key] = val
+    return values
+
+
+def _validate_vault_dir(raw: str, key: str, source: str) -> Path:
+    """볼트 경로가 절대경로이자 실재하는 폴더인지 검증한다(자동 mkdir 금지)."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise VaultConfigError(
+            f"{source}의 {key}는 절대경로여야 합니다(현재 값: {raw!r}). "
+            "폴더를 새로 만들지 않고 중단합니다."
+        )
+    if not candidate.exists():
+        raise VaultConfigError(
+            f"{source}의 {key} 폴더가 존재하지 않습니다: {candidate}. "
+            "폴더를 새로 만들지 않고 중단합니다."
+        )
+    if not candidate.is_dir():
+        raise VaultConfigError(
+            f"{source}의 {key} 경로가 폴더가 아닙니다: {candidate}."
+        )
+    return candidate.resolve()
+
+
+def _nearest_obsidian_root(start: Path) -> Path:
+    """`start` 이상에서 `.obsidian`이 있는 가장 가까운 볼트 루트를 찾는다."""
+    for candidate in (start, *start.parents):
+        try:
+            if (candidate / ".obsidian").exists():
+                return candidate
+        except OSError:
+            continue
+    return start.parent
+
+
+def resolve_vault_paths(
+    *,
+    env_file: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> VaultPaths | None:
+    """OS 환경변수(우선)와 `.env.local`에서 볼트 루트·인박스 경로를 단일 규칙으로 해석한다.
+
+    - OS 환경변수에 `NOTEFACTORY_VAULT_INBOX` 또는 `NOTEFACTORY_VAULT_ROOT`가 하나라도 있으면
+      OS 환경변수만 사용한다(파일 값과의 혼용 차단).
+    - `INBOX`만 있으면 `vault_root`는 가장 가까운 `.obsidian` 상위 폴더(없으면 `vault_inbox.parent`).
+    - `ROOT`만 있으면 `vault_inbox = vault_root / "0-inbox"`이며 역시 실재 폴더여야 한다.
+    - 상대경로나 존재하지 않는 폴더가 들어오면 절대 `mkdir`하지 않고 `VaultConfigError`를 발생시킨다.
+    """
+    env_map = os.environ if environ is None else environ
+    env_inbox = (env_map.get(VAULT_INBOX_ENV_KEY) or "").strip()
+    env_root = (env_map.get(VAULT_ROOT_ENV_KEY) or "").strip()
+    if env_inbox or env_root:
+        raw_inbox, raw_root, source = env_inbox, env_root, "환경변수"
+    else:
+        target_env = resolve_env_file(
+            Path(__file__).resolve().parent,
+            env_file,
+            environ=env_map,
+        )
+        file_vals = _read_env_file_values(target_env) if target_env.is_file() else {}
+        file_inbox = (file_vals.get(VAULT_INBOX_ENV_KEY) or "").strip()
+        file_root = (file_vals.get(VAULT_ROOT_ENV_KEY) or "").strip()
+        if not (file_inbox or file_root):
+            return None
+        raw_inbox, raw_root, source = file_inbox, file_root, f".env.local({target_env})"
+
+    if raw_inbox and raw_root:
+        vault_inbox = _validate_vault_dir(raw_inbox, VAULT_INBOX_ENV_KEY, source)
+        vault_root = _validate_vault_dir(raw_root, VAULT_ROOT_ENV_KEY, source)
+        return VaultPaths(vault_root=vault_root, vault_inbox=vault_inbox)
+    if raw_inbox:
+        vault_inbox = _validate_vault_dir(raw_inbox, VAULT_INBOX_ENV_KEY, source)
+        return VaultPaths(
+            vault_root=_nearest_obsidian_root(vault_inbox),
+            vault_inbox=vault_inbox,
+        )
+    vault_root = _validate_vault_dir(raw_root, VAULT_ROOT_ENV_KEY, source)
+    vault_inbox = vault_root / "0-inbox"
+    if not vault_inbox.exists():
+        raise VaultConfigError(
+            f"{source}의 {VAULT_ROOT_ENV_KEY}({vault_root}) 아래에 '0-inbox' 폴더가 존재하지 않습니다: "
+            f"{vault_inbox}. 폴더를 새로 만들지 않고 중단합니다."
+        )
+    if not vault_inbox.is_dir():
+        raise VaultConfigError(
+            f"{source}의 {VAULT_ROOT_ENV_KEY}({vault_root}) 아래 '0-inbox'가 폴더가 아닙니다: {vault_inbox}."
+        )
+    return VaultPaths(vault_root=vault_root, vault_inbox=vault_inbox.resolve())
+
+
+_WARNED_VAULT_CONFIG_ERRORS: set[str] = set()
+
+
+def _configured_vault_root() -> Path | None:
+    if DEFAULT_VAULT_ROOT is not None:
+        return DEFAULT_VAULT_ROOT
+    try:
+        paths = resolve_vault_paths()
+    except VaultConfigError as exc:
+        msg = str(exc)
+        if msg not in _WARNED_VAULT_CONFIG_ERRORS:
+            _WARNED_VAULT_CONFIG_ERRORS.add(msg)
+            print(
+                f"경고: 볼트 설정이 올바르지 않아 설정된 볼트 없음으로 처리합니다(--vault 미사용): {msg}",
+                file=sys.stderr,
+            )
+        return None
+    return paths.vault_root if paths is not None else None
 
 
 def is_vault_note_path(note_path: Path, *, explicit_vault: bool = False) -> bool:
@@ -73,7 +260,10 @@ def is_vault_note_path(note_path: Path, *, explicit_vault: bool = False) -> bool
                 return True
         except OSError:
             continue
-    vault_key = normalize_note_path_key(_configured_vault_root())
+    vault_root = _configured_vault_root()
+    if vault_root is None:
+        return False
+    vault_key = normalize_note_path_key(vault_root)
     note_key = normalize_note_path_key(resolved)
     if note_key == vault_key:
         return True
@@ -196,13 +386,16 @@ def _exdev_fallback_write_bytes(path: Path, tmp_path: Path, data: bytes) -> None
     한계: 직접 덮어쓰기(`r+b`~`truncate`~`fsync`) 구간에서 강제 종료(`SIGKILL`/정전)되면
     대상이 반쪽 파일로 남을 수 있으나, 직전에 `fsync`·검증된 `.bak` 파일이 보존된다.
     """
+    if path.is_symlink():
+        raise OSError(f"EXDEV 폴백 저장은 대상 심볼릭 링크를 따라가거나 덮어쓰지 않습니다: {path}")
     if not path.exists():
         try:
             _atomic_create_new_verified(path, data)
             return
         except FileExistsError:
             # 검사 직후 다른 프로세스·가상화 레이어에 생성됨 → 기존 파일 백업 폴백으로 전환한다.
-            pass
+            if path.is_symlink():
+                raise OSError(f"EXDEV 폴백 저장은 대상 심볼릭 링크를 따라가거나 덮어쓰지 않습니다: {path}")
 
     original_bytes = path.read_bytes()
     b_fd, backup_name = tempfile.mkstemp(

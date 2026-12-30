@@ -39,7 +39,7 @@ DEFAULT_MAX_COMPLETION_TOKENS = 32768
 #: 모델별 출력 토큰 예산 하한. `_call_generation_dispatcher`가 호출자 policy 값과
 #: 비교해 **큰 쪽**을 쓴다 — 호출자가 더 주면 그대로 두고, 모자라면 여기까지 올린다.
 #:
-#: 왜 모델별인가: round-11이 넣은 단일 cap 4096은 그때 대상(Qwen3.5)에 맞춘 값인데,
+#: 왜 모델별인가: 이전 단일 cap 4096은 초기 대상(Qwen3.5)에 맞춘 값인데,
 #: 지금 후보들은 원 개발사 스펙상 출력 상한이 128K~974K다(2026-08-24 조사). 모두에게
 #: 4096을 주는 것은 스펙의 30분의 1을 주는 셈이고, 실제로 절단을 만들고 있었다.
 #:
@@ -93,6 +93,8 @@ MODEL_MAX_COMPLETION_TOKENS: dict[str, int] = {
     # 응답한다 — 거부도 잘림도 없다. 무료 한도는 토큰이 아니라 요청 횟수(RPD)라
     # 예산을 아낄 이유가 없고, 상한에 딱 맞추면 구글이 상향했을 때 우리만 낮은
     # 값에 묶인다. 넉넉히 주는 쪽이 thinking 방어에도 안전하다.
+    "gemini-4-helium": 131072,
+    "gemini-4-hydrogen": 131072,
     "gemini-3.8-flash": 131072,
     "gemini-3.7-flash": 131072,
     "gemini-3.5-flash-lite": 131072,
@@ -196,7 +198,7 @@ def is_high_quality_allowed_agy_route(provider: str, model: str) -> bool:
     return not any(token in norm_model for token in PERMANENTLY_EXCLUDED_MODEL_TOKENS)
 #: effort를 명시하지 않은 구독형 writer 호출의 기본값.
 #:
-#: docs/04의 "high 필수"(round-25·27)는 **critic/arbiter 역할** 실측이다 —
+#: "high 필수" 실측 근거는 **critic/arbiter 역할** 기준이다 —
 #: 노트에 숨은 창작을 찾아내는 탐지 태스크라 effort에 민감했다. writer는
 #: 원문에서 뽑아 정리하는 추출 작업이고 프롬프트가 구조를 이미 고정하므로
 #: 같은 근거를 그대로 적용할 수 없다. 측정 없이 high를 기본으로 두면 매
@@ -478,8 +480,10 @@ def _parse_subscription_output(raw: str, *, vendor: str) -> tuple[str, str | Non
     if chunks:
         return "".join(chunks), reported
     # agy는 본문을 평문 그대로 낸다. JSON 구조가 없다는 이유로 성공한 응답을
-    # 버리면 안 되지만, JSON처럼 보이는데 본문 필드가 없는 출력은 실패다.
-    if payload is None:
+    # 버리면 안 되며, JSON 본문(`{"findings": [...]}` 등)을 평문으로 낸 경우도
+    # 그대로 본문으로 돌려준다(dispatch 실패는 returncode!=0으로 먼저 걸러진다).
+    # claude/codex/grok 등 봉투 JSON 벤더에서 본문 필드가 없는 출력은 실패다.
+    if payload is None or vendor == "agy":
         return stripped, None
     raise ProviderCallError(f"구독형 디스패처 출력을 해석할 수 없다(vendor={vendor})", failure_actor="vendor")
 
@@ -644,11 +648,19 @@ def _call_subscription_dispatcher(
     if not text_value.strip():
         raise ProviderCallError("구독형 디스패처가 빈 본문을 돌려줬다", failure_actor="vendor")
     usage = _extract_usage_from_portable_receipt(receipt)
+    model_reported = "observed" if reported else "none"
+    model_label_kind = "observed" if reported else "requested"
+    display_model = reported or model
+    model_display_label = (
+        display_model if reported else f"요청한 모델: {display_model}"
+    )
     return {
         "text": text_value,
         "provider": config.name,
-        "model": reported or model,
-        "model_reported": "observed" if reported else "none",
+        "model": display_model,
+        "model_reported": model_reported,
+        "model_label_kind": model_label_kind,
+        "model_display_label": model_display_label,
         "requested_provider": config.name,
         "requested_model": config.model,
         "finish_reason": None,
@@ -658,6 +670,13 @@ def _call_subscription_dispatcher(
         "attempts": None,
     }
 
+
+
+def _resolve_default_env_file() -> Path:
+    """`<repo>/.env.local` → `$NOTEFACTORY_HOME/.env.local` 순으로 기본 env 파일을 찾는다."""
+    from note_run_record import resolve_env_file
+
+    return resolve_env_file(Path(__file__).resolve().parent)
 
 
 def _call_generation_dispatcher(
@@ -691,7 +710,7 @@ def _call_generation_dispatcher(
             "system": system_prompt or "",
             "user": prompt,
             "stream": bool(stream),
-            "env_file": env_file or str((Path(__file__).resolve().parent / ".env.local").resolve()),
+            "env_file": env_file or str(_resolve_default_env_file().resolve()),
             "timeout_seconds": max(1, int(policy.timeout_seconds)),
             "max_completion_tokens": model_completion_budget(
                 config.model, policy.max_completion_tokens

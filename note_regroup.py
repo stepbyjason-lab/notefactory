@@ -1,4 +1,4 @@
-"""구간별 전사 노트를 주제 기준으로 다시 묶는다(round-33-H1 재개 2).
+"""구간별 전사 노트를 주제 기준으로 다시 묶는다.
 
 긴 전사는 구간마다 따로 쓰고 이어 붙였다. 그러자 최상위 제목이 시각 구간이 되고 같은
 주제가 여러 곳에 흩어졌다. 여기서는 모델에게 절 제목과 요지만 주어 주제 묶음·순서·
@@ -21,22 +21,31 @@ from note_harness import (
     extract_json_object,
     load_prompt,
 )
+from note_structure import (
+    _OPEN_FENCE_RE,
+    _PROVENANCE_BOLD_LINE_RE,
+    _indent_width,
+    extract_topic_lines,
+    parse_bold_bullet,
+    parse_topic_line,
+)
 from note_validate import _SOURCE_URL_RE, _canonical_url, _source_urls
 
 REGROUP_PROMPT_NAME = "harness/regroup.md"
 OPERATIONS_TITLE = "운영·안내"
 LINKS_TITLE = "링크와 원문 설명"
+COMMON_LINKS_TITLE = "참고 링크"
 LIMITS_TITLE = "한계 및 미해결 질문"
 _GIST_CHARS = 300
 _GIST_SENTENCES = 3
-#: 같은 입력으로 몇 번 물어 운영 분류를 투표하나(round-33-H1 재개 3). 모두 운영이라고 한 절만 옮긴다.
+#: 같은 입력으로 몇 번 물어 운영 분류를 투표하나. 모두 운영이라고 한 절만 옮긴다.
 REGROUP_VOTES = 3
 #: 읽을 수 있는 답 `REGROUP_VOTES`개를 얻으려고 부르는 최대 횟수.
 REGROUP_MAX_CALLS = 5
 #: 구간 개요 문장의 글자 2개 묶음이 본문에 이 비율보다 적게 있으면 본문에 없는 내용으로 본다.
-#: 실측(b-full-g1·g2 도입 20문장): 본문을 요약한 도입 문장은 0.56~0.89였다.
+#: 실측(도입 20문장): 본문을 요약한 도입 문장은 0.56~0.89였다.
 _COVERED_RATIO = 0.5
-#: 시각·주소 없는 줄끼리 글자 2개 묶음이 이 비율 이상 겹치면 같은 줄로 본다. 실측(round-33-H1
+#: 시각·주소 없는 줄끼리 글자 2개 묶음이 이 비율 이상 겹치면 같은 줄로 본다. 실측
 #: 노트 끝부분 줄 쌍): 뜻이 다른 줄도 0.38까지 겹쳐서, 글자 겹침은 거의 같은 줄만 잡게 둔다.
 _SAME_LINE_RATIO = 0.5
 #: 수집 상태 구역의 항목 이름(note_pipe `COLLECTION_STATUS_MESSAGES`의 「- 댓글:」·「- OCR:」).
@@ -101,8 +110,8 @@ def strip_plan_leaks(lines: list[str]) -> tuple[list[str], int]:
     return kept, len(lines) - len(kept)
 
 
-#: 구간 작가 소스 맨 앞에 코드가 넣는 안내(note_pipe `chunk_part_notice`)의 표지와 고정 문구(round-33-H1
-#: 리뷰 수리 2 — 기준 문서 「조건 3을 다시 낮춘다」). 표지 또는 안내 문장 전체를 받고, 숫자 자리만 숫자로
+#: 구간 작가 소스 맨 앞에 코드가 넣는 안내(note_pipe `chunk_part_notice`)의 표지와 고정 문구.
+#: 표지 또는 안내 문장 전체를 받고, 숫자 자리만 숫자로
 #: 받는다. 문장 일부(「N개 구간으로 나눈 것 가운데」)는 강의 내용과 겹칠 수 있어 받지 않는다. 이 글자가 든
 #: 문장만 지운다. 「N번째 구간」·「이 구간」·「전사 중 후반부」처럼 낱말로 되받은 문장은 강의 내용 문장과
 #: 가를 수 없어 지우지 않는다(알려진 한계). 안내 문구를 바꾸면 여기와 시험을 같이 바꾼다.
@@ -141,51 +150,331 @@ def _strip_notice_sentences(line: str) -> tuple[str | None, list[str]]:
     return (prefix + " ".join(rest) if rest else None), removed
 
 
+def _update_fence_state(
+    line: str, in_fence: bool, fence_char: str, fence_len: int
+) -> tuple[bool, bool, str, int]:
+    """코드펜스 여닫기 상태를 갱신하고 `(이 줄이 펜스 내부/경계인가, in_fence, char, len)`을 반환한다."""
+    m_f = _OPEN_FENCE_RE.match(line.rstrip("\r\n"))
+    if m_f is not None:
+        tok = m_f.group("fence")
+        info = m_f.group("info")
+        if not in_fence:
+            return True, True, tok[0], len(tok)
+        if tok[0] == fence_char and len(tok) >= fence_len and not info.strip():
+            return True, False, "", 0
+    return in_fence, in_fence, fence_char, fence_len
+
+
+def _strip_indent_levels(line: str, width: int) -> str:
+    """선두 공백(탭은 스페이스 2칸 환산)에서 최대 `width`칸만 제거해 하위 상대 들여쓰기를 보존한다."""
+    expanded = line.expandtabs(2)
+    leading = len(expanded) - len(expanded.lstrip(" "))
+    return expanded[min(leading, width) :]
+
+
+def _is_link_keyword(keyword: str) -> bool:
+    clean = _TS_BLOCK_RE.sub("", keyword).strip()
+    return clean in {"참고 링크", LINKS_TITLE}
+
+
 def strip_process_traces(note: str, source_text: str) -> tuple[str, dict[str, list[str]]]:
     """다 만든 구간 병합 노트에서 틀릴 수 없는 만든 과정의 표지 두 가지만 지운다.
 
-    round-33-H1 리뷰 수리 2: 낱말·정규식으로 「만든 과정의 문장인가」를 가르던 규칙은 고칠 때마다
+    낱말·정규식으로 「만든 과정의 문장인가」를 가르던 규칙은 고칠 때마다
     본문 문장과 입력 주소를 지웠다. 그래서 기준 문서 「조건 3을 다시 낮춘다」대로 표지만 본다.
     - 구간 안내 표지: 코드가 넣은 「[구간 안내]」나 안내 문구(`_CHUNK_NOTICE_RE`)가 글자 그대로 든 문장.
       절과 상관없이 문장 단위로 지우고, 같은 줄의 다른 문장은 남긴다.
-    - 링크 절에서 말줄임이 든 자리표시 주소밖에 없는 줄. 다른 주소가 함께 든 줄(입력 주소든 입력 밖
-      주소든), 입력 주소 끝에 말줄임이 붙은 줄은 남긴다.
+    - `## 링크와 원문 설명` 및 계층 `- **참고 링크**`(들여쓴 하위 포함)에서 말줄임이 든 자리표시
+      주소밖에 없는 줄. 다른 주소가 함께 든 줄(입력 주소든 입력 밖 주소든), 입력 주소 끝에 말줄임이
+      붙은 줄은 남긴다.
     표지 없이 구간 안내를 되받은 문장과 입력에 없는 실제 형식의 주소는 지우지 않는다(알려진 한계).
     반환: (노트, {"chunk_echo": 지운 문장, "unsourced_links": 지운 자리표시 링크 줄}).
     """
     source_urls = {_canonical_url(u) for u in _source_urls(source_text)}
     removed: dict[str, list[str]] = {"chunk_echo": [], "unsourced_links": []}
     out: list[str] = []
+    # 활성 링크 헤더 스택(중첩 종료 시 이전 바깥 헤더 indent 복원 및 집계 전파).
+    active_link_stack: list[dict[str, int]] = []
+    all_link_headers: list[dict[str, int]] = []
     section = ""
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _pop_link_header() -> None:
+        item = active_link_stack.pop()
+        if active_link_stack:
+            # 빈 헤더로 삭제될 하위 묶음은 removed, 남는 묶음은 kept로 부모에 전파한다.
+            if item["removed"] > 0 and item["kept"] == 0:
+                active_link_stack[-1]["removed"] += 1
+            else:
+                active_link_stack[-1]["kept"] += 1
+
     for line in note.splitlines():
-        if line.startswith("## "):
-            section = line[3:].strip()
+        was_in_fence = in_fence
+        protected, in_fence, fence_char, fence_len = _update_fence_state(
+            line, in_fence, fence_char, fence_len
+        )
+        if protected:
+            # 펜스 여는 줄이 활성 링크 헤더 이하 들여쓰기면 먼저 팝해 빈 링크 헤더 제거를 맞춘다.
+            if not was_in_fence and active_link_stack:
+                open_indent = _indent_width(line[: len(line) - len(line.lstrip(" \t"))])
+                while active_link_stack and open_indent <= active_link_stack[-1]["indent"]:
+                    _pop_link_header()
+            if active_link_stack:
+                active_link_stack[-1]["kept"] += 1
             out.append(line)
             continue
-        if section == LINKS_TITLE and _is_placeholder_link_line(line, source_urls):
-            removed["unsourced_links"].append(line)
+
+        stripped = line.strip()
+        if line.startswith("## "):
+            section = line[3:].strip()
+            while active_link_stack:
+                _pop_link_header()
+            out.append(line)
             continue
+
+        if active_link_stack and stripped:
+            cur_indent = _indent_width(line[: len(line) - len(line.lstrip(" \t"))])
+            if parse_topic_line(line) is not None:
+                while active_link_stack:
+                    _pop_link_header()
+            else:
+                while active_link_stack and cur_indent <= active_link_stack[-1]["indent"]:
+                    _pop_link_header()
+
+        parsed_b = parse_bold_bullet(line)
+        if parsed_b is not None:
+            b_indent, keyword, desc = parsed_b
+            if _is_link_keyword(keyword):
+                if desc and _is_placeholder_link_line(desc, source_urls):
+                    removed["unsourced_links"].append(line)
+                    if active_link_stack:
+                        active_link_stack[-1]["removed"] += 1
+                    continue
+                entry = {
+                    "out_idx": len(out),
+                    "indent": b_indent,
+                    "removed": 0,
+                    "kept": 1 if desc else 0,
+                }
+                active_link_stack.append(entry)
+                all_link_headers.append(entry)
+                out.append(line)
+                continue
+
+        in_link_area = (section in {LINKS_TITLE, COMMON_LINKS_TITLE}) or bool(active_link_stack)
+        if in_link_area and _is_placeholder_link_line(line, source_urls):
+            removed["unsourced_links"].append(line)
+            if active_link_stack:
+                active_link_stack[-1]["removed"] += 1
+            continue
+
         kept, echoed = _strip_notice_sentences(line)
         removed["chunk_echo"].extend(echoed)
         if kept is not None:
+            if active_link_stack and stripped:
+                active_link_stack[-1]["kept"] += 1
             out.append(kept)
+
+    while active_link_stack:
+        _pop_link_header()
+
+    # 자리표시 줄을 지워 내용이 텅 빈 `- **참고 링크**` 헤더만 제거한다.
+    drop_indices = {
+        item["out_idx"]
+        for item in all_link_headers
+        if item["removed"] > 0 and item["kept"] == 0
+    }
+    if drop_indices:
+        out = [ln for idx, ln in enumerate(out) if idx not in drop_indices]
+
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(out))
     # 내용이 모두 빠진 링크·한계 절은 제목만 남기지 않는다.
-    text = re.sub(rf"(?m)^## (?:{LINKS_TITLE}|{LIMITS_TITLE})\s*(?=^## |\Z)", "", text)
+    text = re.sub(
+        rf"(?m)^## (?:{LINKS_TITLE}|{COMMON_LINKS_TITLE}|{LIMITS_TITLE})\s*(?=^## |\Z)", "", text
+    )
     return text.strip() + "\n", removed
 
 
 def parse_chunk_note(note: str, chunk: int) -> ChunkNote:
-    """구간 노트 하나를 제목·도입·절·링크·한계로 나눈다."""
+    """구간 노트 하나를 제목·도입·항목(키워드/절)·링크·한계로 나눈다.
+
+    계층 노트(`**주제: ...**` + `- **키워드**`)와 기존 `## ` 절 노트를 모두 읽되,
+    코드펜스 내부 줄(`**주제:**`·`- **가짜키워드**`·`# 주석`)을 분리하지 않고
+    하위 들여쓰기 깊이를 그대로 보존한다.
+    """
     parsed = ChunkNote()
     target = parsed.intro
+    has_topic_lines = bool(extract_topic_lines(note))
+    current_keyword_body: list[str] | None = None
+    current_topic: str | None = None
+    current_topic_section: Section | None = None
+    meta_indent: int | None = None
+    keyword_has_indented_child = False
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _route_topic_line(ln: str) -> None:
+        nonlocal current_topic_section
+        if current_topic is None:
+            parsed.intro.append(ln)
+            return
+        if not ln.strip():
+            if current_topic_section is not None:
+                current_topic_section.body.append(ln)
+            return
+        if current_topic_section is None:
+            current_topic_section = Section(title=current_topic, body=[ln], chunk=chunk)
+            parsed.sections.append(current_topic_section)
+        else:
+            current_topic_section.body.append(ln)
+
     for line in note.strip().splitlines():
-        if line.startswith("# ") or line.startswith("**출처:**"):
+        was_in_fence = in_fence
+        protected, in_fence, fence_char, fence_len = _update_fence_state(
+            line, in_fence, fence_char, fence_len
+        )
+        if protected:
+            if not was_in_fence:
+                open_indent = _indent_width(line[: len(line) - len(line.lstrip(" \t"))])
+                if target is parsed.links and meta_indent is None and open_indent == 0:
+                    current_keyword_body = None
+                    keyword_has_indented_child = False
+                    target = parsed.intro
+                elif meta_indent is not None and open_indent <= meta_indent:
+                    meta_indent = None
+                    current_keyword_body = None
+                    keyword_has_indented_child = False
+                    target = parsed.intro
+                elif (
+                    has_topic_lines
+                    and meta_indent is None
+                    and current_keyword_body is not None
+                    and target is current_keyword_body
+                ):
+                    if open_indent == 0 and keyword_has_indented_child:
+                        current_keyword_body = None
+                        keyword_has_indented_child = False
+                        target = parsed.intro
+                    elif open_indent > 0:
+                        keyword_has_indented_child = True
+            if meta_indent is not None and current_keyword_body is not None:
+                current_keyword_body.append(_strip_indent_levels(line, meta_indent + 2))
+            elif has_topic_lines and current_keyword_body is None and current_topic is not None:
+                _route_topic_line(line)
+            else:
+                target.append(line)
+            continue
+
+        if line.startswith("# ") or _PROVENANCE_BOLD_LINE_RE.match(line):
             parsed.head.append(line)
             continue
+
+        if has_topic_lines:
+            topic = parse_topic_line(line)
+            if topic is not None:
+                current_topic = topic
+                current_topic_section = None
+                current_keyword_body = None
+                meta_indent = None
+                keyword_has_indented_child = False
+                target = parsed.intro
+                continue
+
+            if line.startswith("## ") and line[3:].strip() == COMMON_LINKS_TITLE:
+                current_topic = None
+                current_topic_section = None
+                current_keyword_body = parsed.links
+                meta_indent = None
+                keyword_has_indented_child = False
+                target = parsed.links
+                continue
+
+            if target is parsed.links and meta_indent is None:
+                if line.startswith("## "):
+                    target = parsed.intro
+                    current_keyword_body = None
+                    keyword_has_indented_child = False
+                else:
+                    parsed_b_chk = parse_bold_bullet(line)
+                    if parsed_b_chk is not None and parsed_b_chk[0] == 0:
+                        chk_title = _TS_BLOCK_RE.sub("", parsed_b_chk[1]).strip()
+                        if chk_title in {"조건·한계"} or chk_title.startswith("한계"):
+                            target = parsed.intro
+                            current_keyword_body = None
+                            keyword_has_indented_child = False
+                        elif line.strip():
+                            parsed.links.append(line)
+                            continue
+                    else:
+                        if line.strip():
+                            parsed.links.append(line)
+                        continue
+
+            if meta_indent is not None:
+                if not line.strip():
+                    continue
+                cur_indent = _indent_width(line[: len(line) - len(line.lstrip(" \t"))])
+                if cur_indent > meta_indent:
+                    assert current_keyword_body is not None
+                    current_keyword_body.append(_strip_indent_levels(line, meta_indent + 2))
+                    continue
+                # 메타 묶음(참고 링크/조건·한계)보다 같거나 얕은 줄이 오면 종료한다.
+                current_keyword_body = None
+                meta_indent = None
+
+            parsed_b = parse_bold_bullet(line)
+            if parsed_b is not None and parsed_b[0] == 0:
+                b_indent, keyword, desc = parsed_b
+                title = _TS_BLOCK_RE.sub("", keyword).strip()
+                if title in {"참고 링크", "링크와 원문 설명"}:
+                    current_topic_section = None
+                    current_keyword_body = parsed.links
+                    meta_indent = b_indent
+                    keyword_has_indented_child = False
+                    target = parsed.links
+                    if desc:
+                        parsed.links.append(desc)
+                    continue
+                if title in {"조건·한계"} or title.startswith("한계"):
+                    current_topic_section = None
+                    current_keyword_body = parsed.limits
+                    meta_indent = b_indent
+                    keyword_has_indented_child = False
+                    target = parsed.limits
+                    if desc:
+                        parsed.limits.append(desc)
+                    continue
+                current_topic_section = None
+                parsed.sections.append(Section(title=title, body=[line], chunk=chunk))
+                current_keyword_body = parsed.sections[-1].body
+                keyword_has_indented_child = False
+                target = current_keyword_body
+                continue
+
+            if current_keyword_body is not None:
+                if not line.strip():
+                    current_keyword_body.append(line)
+                    continue
+                cur_indent = _indent_width(line[: len(line) - len(line.lstrip(" \t"))])
+                if cur_indent > 0:
+                    keyword_has_indented_child = True
+                    current_keyword_body.append(line)
+                    continue
+                # indent==0 일반 문단·비볼드 목록은 직전 키워드에 섞지 않고 현재 주제 본문으로 분리한다.
+                current_keyword_body = None
+                keyword_has_indented_child = False
+                _route_topic_line(line)
+                continue
+
+            _route_topic_line(line)
+            continue
+
         if line.startswith("## "):
             title = line[3:].strip()
-            if title == LINKS_TITLE:
+            if title in {LINKS_TITLE, COMMON_LINKS_TITLE}:
                 target = parsed.links
             elif title.startswith("한계"):
                 target = parsed.limits
@@ -321,12 +610,13 @@ def clean_topic_title(title: str, fallback: str) -> str:
     return cleaned if cleaned and not _TIME_RE.search(cleaned) else fallback
 
 
-def parse_regroup_response(
+def _parse_regroup_response_with_trees(
     text: str, sections: list[Section]
-) -> tuple[list[str], list[tuple[str, list[int]]], list[int], dict[str, int]]:
-    """모델 응답을 (요약, 주제 묶음, 운영 절, 진단)으로 읽는다. 번호는 0부터로 바꾼다.
+) -> tuple[Answer, list[dict]]:
+    """모델 응답을 한 번만 파싱해 `(Answer, topic_trees)`를 함께 반환한다.
 
-    빠진 절은 제 제목으로 따로 묶어 뒤에 붙인다 — 어떤 절도 버리지 않는다.
+    `topic_trees`는 `Answer[1]`(`topics`)과 1:1 순서로 대응하며 `ids` 집합을 함께 담아
+    중복된 `title`을 가진 주제가 서로 덮어쓰이지 않게 한다.
     """
     try:
         data = json.loads(extract_json_object(text))
@@ -356,22 +646,63 @@ def parse_regroup_response(
             picked.append(value - 1)
         return picked
 
+    def _take_node_ids(node: dict, take_fn: Callable[[object], list[int]]) -> tuple[list[int], list[dict]]:
+        direct = take_fn(node.get("sections"))
+        children: list[dict] = []
+        raw_children = node.get("keywords")
+        if isinstance(raw_children, list):
+            for child in raw_children:
+                if not isinstance(child, dict):
+                    continue
+                c_direct, c_children = _take_node_ids(child, take_fn)
+                if c_direct or c_children:
+                    children.append(
+                        {
+                            "title": clean_topic_title(str(child.get("title") or ""), "세부 항목"),
+                            "sections": c_direct,
+                            "keywords": c_children,
+                        }
+                    )
+        return direct, children
+
+    def _flatten_ids(direct: list[int], children: list[dict]) -> list[int]:
+        out_ids = list(direct)
+        for child in children:
+            out_ids.extend(_flatten_ids(child["sections"], child["keywords"]))
+        return out_ids
+
     topics: list[tuple[str, list[int]]] = []
+    topic_trees: list[dict] = []
     for topic in data["topics"]:
         if not isinstance(topic, dict):
             continue
-        ids = take(topic.get("sections"))
+        direct_ids, kw_children = _take_node_ids(topic, take)
+        ids = _flatten_ids(direct_ids, kw_children)
         if ids:
             title = clean_topic_title(str(topic.get("title") or ""), sections[ids[0]].title)
             topics.append((title, ids))
+            topic_trees.append({"title": title, "ids": set(ids), "keywords": kw_children})
     operations = take(data.get("operations", []))
     for index in range(count):
         if index not in seen:
             diag["missing_ids"] += 1
-            topics.append((clean_topic_title(sections[index].title, "기타"), [index]))
+            fallback_title = clean_topic_title(sections[index].title, "기타")
+            topics.append((fallback_title, [index]))
+            topic_trees.append({"title": fallback_title, "ids": {index}, "keywords": []})
     if not topics:
         raise RegroupError("재배열 응답에 본문 주제가 하나도 없다")
-    return [str(s).strip() for s in summary if str(s).strip()], topics, operations, diag
+    answer: Answer = ([str(s).strip() for s in summary if str(s).strip()], topics, operations, diag)
+    return answer, topic_trees
+
+
+def parse_regroup_response(
+    text: str, sections: list[Section]
+) -> tuple[list[str], list[tuple[str, list[int]]], list[int], dict[str, int]]:
+    """모델 응답을 (요약, 주제 묶음, 운영 절, 진단)으로 읽는다. 번호는 0부터로 바꾼다.
+
+    빠진 절은 제 제목으로 따로 묶어 뒤에 붙인다 — 어떤 절도 버리지 않는다.
+    """
+    return _parse_regroup_response_with_trees(text, sections)[0]
 
 
 Answer = tuple[list[str], list[tuple[str, list[int]]], list[int], dict[str, int]]
@@ -401,7 +732,7 @@ def source_order(sections: list[Section]) -> list[tuple[int, int]]:
     """절마다 원문에서 나오는 자리를 (가장 이른 시각, 절 번호)로 낸다.
 
     구간 작가가 구간 안 절을 시간 순서로 쓰지 않기도 해서 절 번호만으로는 원문 순서와
-    어긋난다(b-full-t1). 시각이 없는 절은 앞 절의 시각을 이어 받고, 시각이 하나도 없는
+    어긋난다. 시각이 없는 절은 앞 절의 시각을 이어 받고, 시각이 하나도 없는
     전사는 절 번호 순서가 된다.
     """
     keys: list[tuple[int, int]] = []
@@ -487,16 +818,122 @@ def _numbers(text: str) -> set[str]:
     return set(_NUMBER_RE.findall(_THOUSANDS_RE.sub("", _TS_BLOCK_RE.sub("", text))))
 
 
-def _render_section(section: Section, *, heading: bool) -> list[str]:
-    body = [
-        f"#{_TS_BLOCK_RE.sub('', line).rstrip()}" if line.startswith("#") else line
-        for line in section.body
-    ]
+def _render_section(section: Section, *, heading: bool, indent: int = 0) -> list[str]:
+    """섹션/키워드 본문을 지정 들여쓰기 깊이로 렌더링한다(하위 들여쓰기 무제한 보존)."""
+    pad = " " * indent
+    body = [line.rstrip() for line in section.body]
     while body and not body[0].strip():
         body.pop(0)
     while body and not body[-1].strip():
         body.pop()
-    return ([f"### {section.title}", ""] if heading else []) + body + [""]
+
+    # 이미 `- **제목**`으로 시작하는 계층 키워드 블록이면 이중 감싸기 없이 들여쓰기만 맞춘다.
+    first_parsed = parse_bold_bullet(body[0]) if body else None
+    already_wrapped = (
+        first_parsed is not None
+        and first_parsed[0] == 0
+        and _TS_BLOCK_RE.sub("", first_parsed[1]).strip() == section.title
+    )
+    out: list[str] = []
+    if already_wrapped:
+        for line in body:
+            out.append((pad + line) if line.strip() else "")
+        out.append("")
+        return out
+
+    inner_pad = pad + ("  " if heading else "")
+    if heading:
+        out.append(f"{pad}- **{section.title}**")
+    base_heading_level: int | None = None
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in body:
+        protected, in_fence, fence_char, fence_len = _update_fence_state(
+            line, in_fence, fence_char, fence_len
+        )
+        if protected:
+            out.append(f"{inner_pad}{line}" if line.strip() else "")
+            continue
+        stripped = line.strip()
+        if not stripped:
+            out.append("")
+            continue
+        if stripped.startswith("#"):
+            hashes = len(stripped) - len(stripped.lstrip("#"))
+            h_title = _TS_BLOCK_RE.sub("", stripped[hashes:]).strip()
+            if base_heading_level is None:
+                base_heading_level = hashes
+            rel_depth = max(0, hashes - base_heading_level)
+            out.append(f"{inner_pad}{'  ' * rel_depth}- **{h_title}**")
+            continue
+        out.append(f"{inner_pad}{line}")
+    out.append("")
+    return out
+
+
+def _render_keyword_tree(
+    node: dict,
+    sections: list[Section],
+    *,
+    indent: int,
+    allowed_ids: set[int],
+    order_rank: list[tuple[int, int]],
+    emitted: set[int],
+) -> list[str]:
+    """중첩된 `keywords` 나무를 깊이 제한 없이 들여쓴 목록으로 렌더링한다."""
+    pad = " " * indent
+    lines: list[str] = [f"{pad}- **{node['title']}**"]
+    direct_ids = sorted(
+        (i for i in node.get("sections", []) if i in allowed_ids and i not in emitted),
+        key=lambda i: order_rank[i],
+    )
+    for index in direct_ids:
+        emitted.add(index)
+        lines.extend(_render_section(sections[index], heading=True, indent=indent + 2))
+    for child in node.get("keywords", []):
+        child_lines = _render_keyword_tree(
+            child,
+            sections,
+            indent=indent + 2,
+            allowed_ids=allowed_ids,
+            order_rank=order_rank,
+            emitted=emitted,
+        )
+        if len(child_lines) > 1:
+            lines.extend(child_lines)
+    return lines if len(lines) > 1 else []
+
+
+def _pick_keyword_nodes(
+    title: str,
+    allowed: set[int],
+    keyword_trees: dict[str, list[dict]] | list[dict] | None,
+    used_tree_indices: set[int],
+) -> list[dict]:
+    """주제 제목과 절 ID 겹침으로 `keywords` 나무를 고른다(중복 제목 덮어쓰기 방지)."""
+    if not keyword_trees:
+        return []
+    if isinstance(keyword_trees, dict):
+        return keyword_trees.get(title) or []
+    best_idx: int | None = None
+    best_score: tuple[int, int] = (-1, -1)
+    for idx, entry in enumerate(keyword_trees):
+        if idx in used_tree_indices or entry.get("title") != title:
+            continue
+        entry_ids = set(entry.get("ids") or ())
+        overlap = len(entry_ids & allowed)
+        if not overlap and entry_ids:
+            continue
+        exact_subset = 1 if entry_ids and entry_ids <= allowed else 0
+        score = (exact_subset, overlap)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    if best_idx is None:
+        return []
+    used_tree_indices.add(best_idx)
+    return keyword_trees[best_idx].get("keywords") or []
 
 
 def assemble_note(
@@ -505,18 +942,45 @@ def assemble_note(
     summary: list[str],
     topics: list[tuple[str, list[int]]],
     operations: list[int],
+    *,
+    keyword_trees: dict[str, list[dict]] | list[dict] | None = None,
+    order: list[tuple[int, int]] | None = None,
 ) -> tuple[str, int]:
-    """묶음대로 본문을 다시 놓는다. 반환: (노트, 본문에 없는 숫자가 있어 뺀 요약 문장 수)."""
+    """주제→키워드→서브키워드 계층으로 본문을 다시 놓는다.
+
+    고정된 `##` > `###` 2층 틀이나 고정 `LINKS_TITLE`/`LIMITS_TITLE` 절을 강제하지
+    않고, 깊이 무제한 들여쓴 키워드 목록으로 재조립한다.
+    반환: (노트, 본문에 없는 숫자가 있어 뺀 요약 문장 수).
+    """
+    rank = order or [(0, i) for i in range(len(sections))]
+    used_tree_indices: set[int] = set()
     body: list[str] = []
     for title, ids in topics:
-        body.extend([f"## {title}", ""])
-        single = len(ids) == 1 and sections[ids[0]].title == title
-        for index in ids:
-            body.extend(_render_section(sections[index], heading=not single))
+        body.extend([f"**주제: {title}**", ""])
+        allowed = set(ids)
+        emitted: set[int] = set()
+        kw_nodes = _pick_keyword_nodes(title, allowed, keyword_trees, used_tree_indices)
+        if kw_nodes:
+            for node in kw_nodes:
+                body.extend(
+                    _render_keyword_tree(
+                        node,
+                        sections,
+                        indent=0,
+                        allowed_ids=allowed,
+                        order_rank=rank,
+                        emitted=emitted,
+                    )
+                )
+        remaining = [i for i in ids if i not in emitted]
+        single = not kw_nodes and len(remaining) == 1 and sections[remaining[0]].title == title
+        for index in remaining:
+            body.extend(_render_section(sections[index], heading=not single, indent=0))
+        body.append("")
     if operations:
-        body.extend([f"## {OPERATIONS_TITLE}", ""])
+        body.extend([f"- **{OPERATIONS_TITLE}**"])
         for index in operations:
-            body.extend(_render_section(sections[index], heading=True))
+            body.extend(_render_section(sections[index], heading=True, indent=2))
 
     body_numbers = _numbers("\n".join(body))
     kept_summary = [s for s in summary if _numbers(s) <= body_numbers]
@@ -528,9 +992,20 @@ def assemble_note(
         out.extend([" ".join(kept_summary), ""])
     out.extend(body)
     if links:
-        out.extend([f"## {LINKS_TITLE}", *links, ""])
+        if len(topics) > 1:
+            out.append(f"## {COMMON_LINKS_TITLE}")
+            out.append("")
+            out.extend(links)
+        else:
+            out.append(f"- **{COMMON_LINKS_TITLE}**")
+            for ln in links:
+                out.append(f"  {ln}" if ln else "")
+        out.append("")
     if limits:
-        out.extend([f"## {LIMITS_TITLE}", *limits, ""])
+        out.append("- **조건·한계**")
+        for ln in limits:
+            out.append(f"  {ln}" if ln else "")
+        out.append("")
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
     return text, len(summary) - len(kept_summary)
 
@@ -566,6 +1041,7 @@ def regroup_chunk_notes(
     usages = []
     errors: list[str] = []
     answers: list[Answer] = []
+    answer_trees: list[list[dict]] = []
     try:
         while len(answers) < REGROUP_VOTES and len(responses) < REGROUP_MAX_CALLS:
             response = generate_fn(message, system_prompt=system_prompt)
@@ -578,11 +1054,14 @@ def regroup_chunk_notes(
                 )
             )
             try:
-                answers.append(parse_regroup_response(raw, sections))
+                parsed_answer, parsed_trees = _parse_regroup_response_with_trees(raw, sections)
             except RegroupError as exc:
                 errors.append(str(exc))
+            else:
+                answers.append(parsed_answer)
+                answer_trees.append(parsed_trees)
     except Exception as exc:
-        # 리뷰 F4 — 도중에 끝나도(제공자 예외 등) 이미 쓴 호출의 토큰은 호출자가 헤더에 더한다.
+        # 도중에 끝나도(제공자 예외 등) 이미 쓴 호출의 토큰은 호출자가 헤더에 더한다.
         try:
             exc.tokens = _summarize_tokens(usages)  # type: ignore[attr-defined]
         except AttributeError:  # 속성을 못 붙이는 예외는 그대로 올린다.
@@ -592,8 +1071,19 @@ def regroup_chunk_notes(
         error = RegroupError(" / ".join(errors))
         error.tokens = _summarize_tokens(usages)
         raise error
-    summary, topics, operations, diag = combine_answers(answers, len(sections), source_order(sections))
-    note, summary_dropped = assemble_note(chunks, sections, summary, topics, operations)
+    order = source_order(sections)
+    summary, topics, operations, diag = combine_answers(answers, len(sections), order)
+    chosen_idx = int(diag.get("chosen_answer", 1)) - 1
+    keyword_trees = answer_trees[chosen_idx] if 0 <= chosen_idx < len(answer_trees) else []
+    note, summary_dropped = assemble_note(
+        chunks,
+        sections,
+        summary,
+        topics,
+        operations,
+        keyword_trees=keyword_trees,
+        order=order,
+    )
     diag.update(
         {
             "sections": len(sections),

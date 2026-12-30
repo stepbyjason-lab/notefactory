@@ -1,8 +1,8 @@
-// Shared bounded-I/O and quota-normalization helpers for R72a source adapters.
+// Shared bounded-I/O and quota-normalization helpers for source adapters.
 // These helpers never return credentials, raw HTTP bodies, headers, or command lines.
 
 // NoteFactory is standalone: usage observations are returned to its caller,
-// not written to Madi's project ledger or any shared runtime state.
+// not written to any external project ledger or shared runtime state.
 function logCall() {}
 
 export const SOURCE_TIMEOUT_MS = 10_000;

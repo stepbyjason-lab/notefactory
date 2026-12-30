@@ -2,22 +2,24 @@
 
 # 고품질 모드 Antigravity(`agy`) 구독 경로 기술 명세
 
-> **현재 공개 버전: v0.1.8**
+> **현재 공개 버전: v0.1.9**
 >
 > 사용자 설명서([README.ko.md](../README.ko.md) · [README.md](../README.md))에서 분리한 내부 규칙·상수·가드·기록 필드·오류 코드 정본입니다.
 
 ## 1. 개요 및 모드 잠금 정책
 
-- `--mode subscription`은 이 버전에서 잠겨 있습니다(`SUBSCRIPTION_MODE_LOCKED = True`). `note_pipe.py`와 `note_batch.py` 모두 모델 호출·사용량 조회·승인 검사·노트 생성 없이 종료 코드 `1`로 멈춥니다. `--dry-run`이어도 큐를 읽지 않고 `summary.json`을 쓰지 않으며, 어떤 CLI 옵션이나 환경변수로도 잠금을 풀 수 없습니다.
-- `--mode high_quality`는 API 경로(`gemini`, `openrouter`, `nvidia_nim` 등) 외에, 아래 허용 규칙을 통과한 Antigravity(`agy`) Hydrogen·Helium 모델만 선택적으로 허용합니다.
-- `high_quality`는 `--provider`, `--model`, `--profile`, critic 옵션, 배치 `--providers`를 무시하며 타 writer 모델 폴백이나 무료 critic 풀 대체 없이 자체 경로만 사용합니다.
-- `.env.example`에는 고품질 경로가 비어 있으며, `HIGH_QUALITY_WRITER_ROUTE`와 `HIGH_QUALITY_CRITIC_ROUTES` 두 값이 모두 있어야 실행됩니다.
+- `--mode subscription`은 벤더별 잠금(`SUBSCRIPTION_VENDOR_LOCKS`)으로 제어합니다. **지금은 Antigravity(`agy`, 기본 `gemini-helium` 쓰기 + `gemini-4-hydrogen-high` 교차 검사) 구독만 열려 있으며**, `claude`·`codex`·`grok`는 잠겨 호출 `0회`·종료 코드 `1`로 차단됩니다(환경변수·옵션·토글 우회 불가).
+- 기본 모드(`--mode` 미지정 또는 `high_quality`)는 `.env.local`에 `agy`가 적혀 있어도 무료 API `Helium 20편 → Hydrogen 20편` 자동 이어가기(총 `40편`)를 먼저 사용합니다. 무료 한도가 남아 있을 때 바로 구독으로 만들려면 `--prefer-subscription`을 지정합니다(기존 승인 가드 필수).
+- 무료·구독 `Helium`·`Hydrogen`은 크리틱 슬롯만 제외하고 지시문·추론 강도 요청값(`reasoning_effort_requested="high"`)·절차(`plan=False`, 한 편에 한 번 쓰기 `repair_budget=0`, 다회 수리/재검사 기본 비활성)·합격 기준을 `build_unified_helium_hydrogen_harness_options` 한 벌로 공유합니다. 단, 현행 `second-opinion` request schema v1(무료 API)는 `reasoning_effort` 필드를 지원하지 않으므로 무료 API에서는 `reasoning_effort_status="unsupported_by_transport"`로 기록하고(임의 필드 미전송), `agy` `-high` 슬러그 경로는 `"applied_via_model_slug"`로 기록합니다.
+- 기본 검사(크리틱) 체인은 `HIGH_QUALITY_CRITIC_ROUTES` / `NOTEFACTORY_CRITIC_MODEL_SLOT` 미설정 시 **`gemini-3.8-flash → gemini-3.7-flash → gemini-3.6-flash`**(로컬 상한 각 20회/일이며, 공급자 무료 RPD 버킷 공유 시 조기 429로 하위 슬롯 전환·소진될 수 있음)를 사용합니다. **무료 `Helium`/`Hydrogen` 하루 몫은 쓰기 전용이며 검사 슬롯에서 차단됩니다**(단, `agy:` 구독 경로는 교차 검사 허용). 검사 전 슬롯이 503·타임아웃·한도 소진 등으로 실패하면 노트를 버리지 않고 보존하며 `verified=False`와 사유(`critic_status="exhausted_no_fallback"`, `critic_exhausted_reason`)를 `.run.json`에 남깁니다. 재수정 전략(`NOTEFACTORY_REPAIR_STRATEGY`) 슬롯의 기본값은 **`미지정`**이며, `b2` 동시 수정 방식은 결과 불량으로 전 모드에서 거부됩니다. `Flash-Lite` 검수 슬롯은 `|cap=20` 또는 `HIGH_QUALITY_CRITIC_DAILY_CAPS=20`이 남아 있어도 무시하고 HTTP 429 응답 시 멈춥니다.
+- 무료 40편 소진 뒤 구독 없이 `Flash 3.8 이하`로 전환 승인한 노트는 헤더 아래 `[저품질]` 경고 줄과 `.run.json`의 `low_quality_warning: true`, `low_quality_reason: "free_high_quality_40_exhausted_flash_fallback"`을 기록합니다.
+- `agy` 영수증은 백엔드 실측 모델명이 미보고(`model_reported="none"`)이므로 기록(`model_label_kind="requested"`, `model_display_label="요청한 모델: <model>"`)과 출력에서 **`「요청한 모델」`**로 표기합니다.
 
-## 2. 허용 모델 정규식 및 영구 차단 목록
+## 2. 허용 모델 정규식 및 제외 대상 모델 목록
 
 ### 2.1 허용 `agy` 모델 패턴
 
-- `is_high_quality_allowed_agy_route(provider, model)`는 `provider`가 정확히 `agy`이고 `model`(소문자 정규화)이 아래 정규식에 전체 일치하며 영구 차단 토큰을 포함하지 않을 때만 `True`를 반환합니다.
+- `is_high_quality_allowed_agy_route(provider, model)`는 `provider`가 정확히 `agy`이고 `model`(소문자 정규화)이 아래 정규식에 전체 일치하며 제외 대상 토큰을 포함하지 않을 때만 `True`를 반환합니다.
   - 허용 정규식(`_HIGH_QUALITY_AGY_ALLOWED_MODEL_RE`):
     ```regex
     ^gemini-(?:\d+-hydrogen|helium)-(?:low|medium|high|xhigh)$
@@ -26,12 +28,12 @@
 - effort 접미사 정규식(`_AGY_EFFORT_SUFFIX_RE`): `-(?:low|medium|high|xhigh)$`.
   - `_call_subscription_dispatcher`는 이미 effort 접미사가 붙은 `agy` 모델 슬러그에 기본값 `-medium`을 중복 부착하지 않습니다.
 
-### 2.2 차단 벤더·별칭 및 영구 차단 토큰 (9종)
+### 2.2 차단 벤더·별칭 및 제외 대상 토큰 (9종)
 
 - 차단 구독 벤더(`SUBSCRIPTION_VENDORS`): `codex`, `agy`, `claude`, `grok`
 - 차단 별칭(`SUBSCRIPTION_VENDOR_ALIASES`): `antigravity`
   - `agy`만 위 허용 정규식 통과 모델에 한해 `high_quality`에서 예외적으로 허용됩니다. `codex`, `claude`, `grok`, `antigravity` 별칭, 허용 정규식 밖 `agy` 모델은 호출 `0회`·일일 한도 미차감으로 종료 코드 `1`로 거부됩니다.
-- 영구 차단 토큰 9종(`PERMANENTLY_EXCLUDED_MODEL_TOKENS`): `sonnet`, `opus`, `fable`, `terra`, `sol`, `carbon`, `neon`, `ultra`, `pro`.
+- 제외 대상 토큰 9종(`PERMANENTLY_EXCLUDED_MODEL_TOKENS`): `sonnet`, `opus`, `fable`, `terra`, `sol`, `carbon`, `neon`, `ultra`, `pro`.
   - 이 토큰 중 하나라도 모델 문자열(소문자)에 부분 일치하면 환경변수로도 우회할 수 없이 거부됩니다.
 - `note_batch.py`는 배치 실행 시작 시(`--dry-run` 이후, 항목 호출 전) `raw_high_quality_env_has_subscription_route`로 `HIGH_QUALITY_*` 원시 값에 구독 벤더·별칭이 섞였는지 직접 확인해 파싱 실패 여부와 무관하게 종료 코드 `1`로 멈춥니다.
 
@@ -107,7 +109,7 @@
   - `agy` 모델 컨텍스트 상한(`AG_HYDROGEN_CONTEXT_LIMIT_TOKENS`): `1,000,000` tokens.
   - 시스템·출력 예약분(`AG_CONTEXT_RESERVE_TOKENS`): `65,536` tokens → 허용 입력 상한(`AG_MAX_INPUT_TOKENS`) `934,464` tokens.
   - 토큰 환산(`AG_BYTES_PER_TOKEN_FACTOR`): `3.0 B/tok`, `maxTokensPerUserInputStep = max(64,000, ceil(brief_bytes / 3.0) + 4,096)`.
-  - 참고: 비활성 `--mode subscription` 레지스트리에 정의된 `codex`(`475,000`, 예약 `32,768`)·`claude`(`200,000`, 예약 `16,384`) 기본값은 현재 잠금으로 실행되지 않습니다.
+  - 참고: `--mode subscription` 레지스트리에 정의된 `codex`(`475,000`, 예약 `32,768`; 잠금)·`claude`(`200,000`, 예약 `16,384`; 잠금) 기본값은 잠금 해제 전에는 호출할 수 없습니다.
 - 검사 시점:
   1. 사용량 조회·한도 차감 전: writer 브리프와 critic 최소 브리프 사전 검사.
   2. 각 critic 슬롯 호출 직전: 실제 `source_text` + `note`가 결합된 브리프 재검사.
@@ -122,7 +124,7 @@
   - 인라인 `|cap=20` → 당일 `20`회까지 사용.
   - 인라인 `|cap=429` → HTTP 429 / rate-limit 감지 시 당일 소진 처리.
   - `HIGH_QUALITY_CRITIC_DAILY_CAPS`(예: `20,20,429`)로 인라인 생략 슬롯 상한 지정 가능.
-  - 둘 다 생략하면 앞의 3개 슬롯은 `daily` 20회, 4번째 이후는 `http_429`.
+  - 둘 다 생략하면 **Flash-Lite** 계열은 `http_429`(남아 있는 `|cap=20`·`HIGH_QUALITY_CRITIC_DAILY_CAPS=20` 무시), 비-Lite 슬롯은 앞의 3개만 `daily` 20회이고 4번째 이후는 `http_429`.
 - **수리 생략 보존:** `agy` writer 수리 직전에 하루 한도가 소진되었거나 쓸 critic 슬롯이 없으면 `RepairSkippedError`로 수리를 건너뛰고 초안 노트를 보존합니다(`critic_status="report_only_quota_exhausted"`, `verified=false`).
 - **상태 파일 경로:** `%LOCALAPPDATA%/NoteFactory/quota_state.json`(POSIX: `$XDG_STATE_HOME/notefactory/quota_state.json` 또는 `~/.local/state/notefactory/quota_state.json`, 환경변수 `NOTEFACTORY_QUOTA_STATE_PATH`로 재지정).
 - **원자 저장·Windows 재시도·교차 경계(`EXDEV` / `WinError 17`) 폴백:** 임시 파일에 Pure LF UTF-8 JSON을 `fsync` 후 `os.replace()`로 교체하며, Windows 일시적 `PermissionError`(`winerror` `None`·`5`·`32`)는 `(0.02, 0.04, 0.08, 0.16)`초 간격으로 최대 `4`회 재시도합니다. 드라이브·앱 가상화 경계로 `EXDEV`/`WinError 17`이 발생하면 신규 파일은 배타 생성·검증, 기존 파일은 `.bak` 백업·검증과 폴백 교체(실패 시 복원, 복원 실패 시 백업 실재 시에만 보존 경로 안내)로 처리합니다.
@@ -171,6 +173,9 @@
 | `diagnostics.repair_iterations[].post_repair_residual_suspect_count` | 수리 후 비차단 의심 잔존 건수(`flag` 등급) |
 | `critic_status` | `completed`, `completed_with_uncertain_warning`, `repaired`, `exhausted_no_fallback`, `report_only_quota_exhausted` |
 | `critic_disposition` | `grounded_filter_clean`, `grounded_filter_uncertain_warning`, `grounded_repair_1shot`, `report_only` |
+| `critic_exhausted_reason` | (`diagnostics`) 고품질/구독 검수 전 슬롯 실패·소진 사유 |
+| `low_quality_warning` | 무료 40편 소진 후 `Flash 3.8 이하` 전환 승인 시 `true` |
+| `low_quality_reason` | `free_high_quality_40_exhausted_flash_fallback` |
 | `blocking_failure` | 차단 실패(`verified: false`, 종료 코드 `1`) 발생 시 사유 |
 | `stt_normalizations` | writer가 문맥으로 교정했다고 보고한 전사 오표기 쌍 |
 
@@ -205,7 +210,7 @@
 | `note_pipe.py` | `1` | 처리 실패, 고품질 경로 누락/오류, 차단된 벤더·모델, 승인 누락·불일치, 사용량 조회 실패, `180,000` B·컨텍스트 상한 초과, `--mode subscription` 잠금 |
 | `note_pipe.py` | `2` | 잘못된 CLI 인자 |
 | `note_pipe.py` | `3` | 합성할 소스 없음(`no_speech` 및 유효 원저자 텍스트 부재) |
-| `note_pipe.py` | `4` | 고품질 하루 20회 한도 도달 및 일반품질 전환 미승인/비대화형 |
+| `note_pipe.py` | `4` | 무료 고품질 기본 40편(`Helium 20 + Hydrogen 20`) 소진 후 `Flash 3.8 이하` 저품질 경고 미승인/비대화형 |
 | `note_pipe.py` | `5` | 재수집 필요(`challenge`/`failed`, `recollect.jsonl` 기록) |
 | `note_batch.py` | `0` | 실패·미검증 항목 없음 |
 | `note_batch.py` | `1` | 미검증 노트 존재, `--mode subscription` 잠금(`--dry-run` 포함), 시작 시 차단 경로 또는 `agy` 승인·`--subscription-max-notes` 누락 |

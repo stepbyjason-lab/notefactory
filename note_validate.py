@@ -1,13 +1,12 @@
 """note_validate.py — 결정적 게이트(0토큰) 순수 함수 모음.
 
-계약: `.handoff/rounds/round-04-harness-sweep-contract.md` §4(T2, note_validate
-불릿) · 설계: `docs/05-note-harness-design.md` §2-③ (a)~(d).
+설계: 전사·텍스트 합성 노트의 결정적 품질 게이트 (a)~(d).
 
 이 모듈은 LLM을 호출하지 않는다. 네트워크·파일 I/O도 하지 않는다 — 모든
 핵심 함수는 문자열/파싱된 구조를 인자로 받아 문자열/구조를 반환하는 순수
 함수다(호출자가 전사·노트를 어디서 읽어오는지는 이 모듈의 관심사가 아니다).
 
-게이트 4종(docs/05 §2-③, `run_gates`가 순서대로 실행):
+게이트 4종(`run_gates`가 순서대로 실행):
   (a) 타임스탬프 정규화 — 모든 `[t=...]` 표기를 `[t=HH:MM:SS]` 단일 형식으로 통일
   (b) 타임스탬프 실재 대조 — 전사(SRT 블록 시각/인라인 표기)에 실존하는지 ±2s
       허용 대조. 미실존 → 표기 제거 + finding 기록
@@ -15,12 +14,12 @@
       자유 `## ` 콘텐츠 헤딩의 최대-cardinality 1:1 매칭(개요 없으면 생략)
   (d) 구조 린트 — legacy는 고정 8섹션, functional은 제목 + 콘텐츠 섹션 존재
 
-(e) 팽창률 게이트(`check_inflation_ratio`, round-10 계약 §3) — `run_gates`의
+(e) 팽창률 게이트(`check_inflation_ratio`) — `run_gates`의
     일부가 아니다. `note_pipe.py::run()`이 `source_kind == "text_post"`일 때만
     하네스 실행 직후 직접 호출하는 별도 post-hoc 게이트다(원문 대비 산출물
     길이 배율 상한 판정).
 
-round-03 4방향 비교(comparison.md)에서 실측된 타임스탬프 형식 편차:
+모델 출력에서 실측된 타임스탬프 형식 편차:
   - deepseek(무료): `[t=32:08:849]` 같은 `MM:SS:ms`를 `:` 구분자로 오기
     (콜론 3개, 세 번째 그룹이 ms) — `note_nvidia_nim_deepseek-ai-deepseek-v4-pro.md`
   - codex-5.5: `[t=00:15:20,159]` — `HH:MM:SS,ms`(쉼표 앞 ms 명시)
@@ -42,6 +41,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlparse, urlsplit, urlunsplit
+
+from note_structure import (
+    _HEADING_RE,
+    _indent_width,
+    extract_hierarchy_blocks,
+    extract_hierarchy_titles,
+    extract_no_topic_reason,
+    extract_topic_lines,
+    has_no_topic_sentinel,
+    inspect_note_structure,
+    parse_bold_bullet,
+    parse_topic_line,
+    strip_ai_supplement_boxes,
+)
 
 # ---------------------------------------------------------------------------
 # 상수 / 정규식
@@ -125,7 +139,7 @@ _H2_RE = re.compile(r"^## (?P<title>.+?)\s*$", re.MULTILINE)
 _H1_RE = re.compile(r"^# (?!#).+$", re.MULTILINE)
 
 #: 닫힌(paired) fenced block만 제거한다. 미닫힌 여는 펜스를 EOF까지
-#: 제거하지 않는 것은 round-13 부록 A의 의도적 회귀 방지 결정이다.
+#: 제거하지 않는 것은 의도적 회귀 방지 결정이다.
 _FENCE_BLOCK_RE = re.compile(r"(?m)^\s*```.*?^\s*```", re.DOTALL)
 
 # 원문에 그대로 써야 하는 자료가 있을 때, 요약이 그 실물을 덮어버리지 않게
@@ -159,6 +173,7 @@ _SOURCE_URL_RE = re.compile(
 )
 _URL_SECTION_RE = re.compile(r"(?im)^##\s+.*(?:링크|url|URL|자료|repository|저장소)")
 _LINK_ONLY_SECTION_RE = re.compile(r"(?im)^##\s+.*(?:링크|(?<![A-Za-z])url(?![A-Za-z]))")
+_LINK_ONLY_KEYWORD_RE = re.compile(r"(?:링크|(?<![A-Za-z])url(?![A-Za-z]))", re.IGNORECASE)
 _COPYABLE_ARTIFACT_SECTION_RE = re.compile(
     r"(?:프롬프트|템플릿|체크리스트|코드|명령어|스크립트|"
     r"(?<![A-Za-z])(?:prompt|template|checklist|code|command|script)s?(?![A-Za-z]))",
@@ -638,10 +653,10 @@ def normalize_timestamps(
     파싱 가능한 값은 재작성 후 kind="ts_normalized" finding을 남긴다.
     한 괄호에 쉼표로 이은 여러 시각(`[t=00:49:01, 00:50:07]`)은 값마다 정규화해
     `[t=HH:MM:SS, t=HH:MM:SS]`로 쓴다. 읽을 수 없는 값(`02:22:0`처럼 잘린 값)은
-    추정해 채우지 않고 지운다 — kind="ts_unparseable_removed"(round-33-H1 재개 2:
+    추정해 채우지 않고 지운다 — kind="ts_unparseable_removed"(
     그대로 두었더니 깨진 표기가 노트에 남았다).
 
-    round-46 `P2-1`: `normalize_bare=True`이면 코드 펜스·마크다운 링크·위키링크 밖의
+    `normalize_bare=True`이면 코드 펜스·마크다운 링크·위키링크 밖의
     bare `[HH:MM:SS]`/`[MM:SS]` 타임스탬프도 `[t=HH:MM:SS]`로 정규화하여 후속
     `verify_timestamps`가 동일 기준으로 검증·제거할 수 있게 한다.
     """
@@ -770,7 +785,7 @@ def verify_timestamps(
 def _extract_learning_path_titles(note: str) -> list[str]:
     """`## Learning Path` 아래 `### ` 헤딩의 제목 텍스트만 순서대로 추출한다.
 
-    round-06 T3 — 결측 topic 이름을 계산하려면 최종 노트가 실제로 커버한
+    결측 topic 이름을 계산하려면 최종 노트가 실제로 커버한
     섹션 "제목"이 필요하다(기존 `_count_learning_path_sections`는 개수만
     반환). 정확 문자열 일치가 아니라 완화 매칭(`_topic_covered`)에 쓰이므로
     여기서는 원문 그대로(strip만) 반환한다.
@@ -795,7 +810,7 @@ def _extract_learning_path_titles(note: str) -> list[str]:
     ]
 
 
-#: topic 커버 판정 임계(round-06 G5 P1-1). 두 제목의 토큰 집합 **Jaccard
+#: topic 커버 판정 임계. 두 제목의 토큰 집합 **Jaccard
 #: 유사도**(교집합/합집합)가 이 값 이상이면 커버로 본다. 0.6은:
 #:   - "결제 퍼널 최적화" vs "결제 퍼널 최적화 전략"(재서술) = 3/4 = 0.75 → 커버
 #:   - "전략" vs "가격 전략 심화"(우연 1토큰 겹침) = 1/3 = 0.33 → 미커버
@@ -810,7 +825,7 @@ def _normalize_topic_label(title: str) -> str:
 
 
 def _significant_tokens(title: str) -> set[str]:
-    """정규화된 제목을 토큰 집합으로 분해한다(round-06 G5 P1-1).
+    """정규화된 제목을 토큰 집합으로 분해한다.
 
     영문/숫자 연속과 한글 음절 연속을 토큰으로 본다. 한국어는 "첫/두/세"처럼
     1음절 토큰이 topic을 구분하는 유의 정보일 수 있으므로 길이로 버리지
@@ -823,7 +838,7 @@ def _significant_tokens(title: str) -> set[str]:
 
 def _topic_covered(topic_title: str, section_titles: list[str]) -> bool:
     """`topic_title`이 최종 노트의 Learning Path 섹션 제목 중 하나로 커버됐는지
-    **토큰 집합 Jaccard 유사도 임계**로 판정한다(round-06 G5 P1-1).
+    **토큰 집합 Jaccard 유사도 임계**로 판정한다.
 
     기존 구현은 정규화 후 raw 양방향 substring 포함(`a in b or b in a`)을
     썼는데, 이는 두 방향 모두에서 오매칭했다:
@@ -862,9 +877,9 @@ def check_completeness(
     """`## Learning Path` 아래 `### ` 섹션 수를 개요 topics 수와 대조한다.
 
     `plan_topic_count`가 None이면 개요가 없다는 뜻이므로 검사를 생략한다
-    (docs/05 §2-③(c) "개요 없으면 검사 생략").
+    ("개요 없으면 검사 생략").
 
-    round-06 T3(수렴 iter1 P0-2): `plan_topics`가 주어지면(plan topic 이름
+    `plan_topics`가 주어지면(plan topic 이름
     리스트) 단순 개수 미달뿐 아니라 **어느 topic이 최종 노트에서 커버되지
     않았는지**까지 계산해 `Finding.detail`에 이름을 명시한다. repair 패스가
     "15/16" 같은 카운트 문자열만 받으면 무엇을 추가해야 하는지 전혀 알 수
@@ -924,7 +939,7 @@ def check_completeness(
 #: 무효다 — 그때는 plan이 topic을 4·7·14개로 제멋대로 쪼갰고, 잘게 쪼갤수록 topic당
 #: 요구 항목이 1~2개라 비율이 자동으로 1.0이 됐다. 개수를 소스에 고정하자 topic당
 #: 항목이 늘면서 최소값이 0.857에서 0.778로 내려갔다. 흔들리는 하네스 위에서 잰
-#: 값으로 임계를 잡으면 안 된다는 round-33의 교훈이 이 자리에서도 그대로였다.
+#: 고정값으로 임계를 잡으면 안 된다는 교훈이 이 자리에서도 그대로였다.
 _TOPIC_CONTENT_COVER_RATIO = 0.7
 
 
@@ -951,17 +966,11 @@ def _norm_frag(text: str) -> str:
 
 
 def _section_bodies(note: str) -> list[tuple[str, str]]:
-    """`## ` 헤딩마다 (제목, 다음 헤딩 전까지의 본문) 쌍을 만든다."""
-    matches = list(_H2_RE.finditer(note))
-    out: list[tuple[str, str]] = []
-    for i, m in enumerate(matches):
-        start = m.end()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(note)
-        out.append((m["title"].strip(), note[start:end]))
-    return out
+    """`## `~`######` 헤딩, `**주제:**`, 볼드 키워드 하위 본문 쌍을 만든다."""
+    return extract_hierarchy_blocks(note)
 
 
-#: 게이트 지적의 처리 층(round-35 §D). 실패를 한 칸으로 뭉뚱그리면 "완벽하지 않다"가
+#: 게이트 지적의 처리 층. 실패를 한 칸으로 뭉뚱그리면 "완벽하지 않다"가
 #: "노트가 없다"가 된다. 세 층으로 가른다.
 #:
 #:   block  내보내면 안 되는 것 — 폴백한다
@@ -977,6 +986,7 @@ def _section_bodies(note: str) -> list[tuple[str, str]]:
 #: 노트가 "80%"로 환산한 것이 창작으로 잡혔다). 게이트에 넣을 수 있는 것은 오탐이
 #: 없는 신호뿐이다.
 GATE_FINDING_TIER: dict[str, str] = {
+    "no_topic": "block",
     "ts_removed": "retry",
     "completeness": "retry",
     "structure": "retry",
@@ -986,6 +996,7 @@ GATE_FINDING_TIER: dict[str, str] = {
     "ocr_ui_dump": "retry",
     "post_repair_residual": "retry",
     "post_repair_residual_suspect": "flag",
+    "post_repair_source_quote_drop": "retry",
     "uncertain_ts": "flag",
     "ts_unparseable_removed": "flag",
     "ts_normalized": "flag",
@@ -1008,9 +1019,9 @@ def _completeness_content(
     """각 topic 섹션이 **그 topic의 원문 근거 항목**을 담았는지 본다.
 
     제목 대조(`_completeness_functional`)는 "섹션을 만들었는가"만 잰다. 제목을
-    plan 그대로 쓰게 하면(round-35 ⓐ) 그 검사는 통과가 기정사실이 되므로, 헤딩만
+    plan 그대로 쓰게 하면 그 검사는 통과가 기정사실이 되므로, 헤딩만
     개수 맞춰 만들고 속을 비우는 회피가 열린다. 이 함수가 그 자리를 메운다 —
-    round-04가 "얕게 줄이기 차단"으로 의도한 것을 이름이 아니라 내용으로 잰다.
+    "얕게 줄이기 차단" 의도를 이름이 아니라 내용으로 잰다.
 
     plan이 지어낸 항목은 요구 대상에서 빠진다(원문에 없는 것은 애초에 요구하지
     않는다). 그래서 plan의 창작이 게이트를 통해 노트에 강요되지 않는다.
@@ -1020,7 +1031,13 @@ def _completeness_content(
 
     src = _norm_frag(source)
     sections = _section_bodies(note)
-    by_title = {_norm_frag(t): body for t, body in sections}
+    by_title: dict[str, str] = {}
+    for title, body in sections:
+        key = _norm_frag(title)
+        if key in by_title:
+            by_title[key] = f"{by_title[key]}\n{body}"
+        else:
+            by_title[key] = body
 
     short: list[str] = []
     for title, items in plan_topic_items:
@@ -1049,8 +1066,8 @@ def _completeness_content(
 
 
 def _content_titles(note: str, plan_topics: list[str]) -> list[str]:
-    """topic 후보 = 모든 `## ` 헤딩(요약-마커 휴리스틱 없음)."""
-    return [match["title"].strip() for match in _H2_RE.finditer(note)]
+    """topic 후보 = `**주제:**` 줄, `##`~`######` 헤딩, 볼드 키워드·서브키워드."""
+    return extract_hierarchy_titles(note)
 
 
 def _matched_functional_topics(note: str, plan_topics: list[str]) -> set[int]:
@@ -1159,39 +1176,40 @@ def _lint_structure_legacy(note: str) -> list[Finding]:
 
 
 def _lint_structure_functional(note: str) -> list[Finding]:
-    """제목·콘텐츠 섹션·실제 본문으로 문서 붕괴를 검사한다.
+    """제목·주제 줄·계층 목록·실제 본문으로 문서 붕괴와 주제 미확보를 검사한다.
 
-    짧은 단일-topic 노트는 허용하되, 제목/헤딩만 있거나 서로 무관한
-    목록만 나열한 출력을 성공으로 보지 않는다.
+    `#`/`##`/`###` 제목이 없어도 `**주제: <한 문장>**`와 들여쓴 키워드·서브키워드
+    목록으로 짠 노트는 정상으로 인정한다. 반면 빈 문서, 주제와 본문 설명이 없는
+    단순 낱말 나열, `<!-- note-status: no-topic -->` 실패 표지는 실패 처리한다.
     """
-    note = _strip_fences(note)
+    info = inspect_note_structure(note)
+    if info["has_no_topic_sentinel"]:
+        reason = str(info["no_topic_reason"] or "원문에서 핵심 주제를 잡지 못했습니다.")
+        return [Finding(kind="no_topic", detail=reason)]
+
     findings: list[Finding] = []
-    if not _H1_RE.search(note):
+    has_h1 = bool(info["has_h1"])
+    h2_count = int(info["h2_count"])  # type: ignore[arg-type]
+    h3_count = int(info["h3_plus_count"])  # type: ignore[arg-type]
+    has_topic_line = bool(info["topic_lines"])
+    body_lines: list[str] = info["body_lines"]  # type: ignore[assignment]
+    all_list_lines = bool(info["all_list_lines"])
+    is_structured_list = bool(info["is_structured_list"])
+
+    if not has_h1 and not has_topic_line:
         findings.append(Finding(kind="structure", detail="제목 없음"))
 
-    h2 = _H2_RE.findall(note)
-    h3 = _H3_RE.findall(note)
-    if len(h2) < 1 and len(h3) < 1:
+    if not has_topic_line and h2_count < 1 and h3_count < 1:
         findings.append(
             Finding(
                 kind="structure",
-                detail=f"붕괴(섹션 0개: ## {len(h2)} / ### {len(h3)})",
+                detail=f"붕괴(섹션 0개: ## {h2_count} / ### {h3_count})",
             )
         )
 
-    content_lines = []
-    for raw_line in note.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("```") or line in {"<!--", "-->"}:
-            continue
-        if re.match(r"^[A-Za-z][A-Za-z0-9_-]*:\s*.*$", line):
-            # 생성 노트 앞부분의 기계 판독용 provenance 메타는 본문이 아니다.
-            continue
-        content_lines.append(line)
-
-    if not content_lines:
+    if not body_lines:
         findings.append(Finding(kind="structure", detail="본문 없음"))
-    elif all(re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", line) for line in content_lines):
+    elif all_list_lines and not is_structured_list:
         findings.append(
             Finding(kind="structure", detail="무관 나열 의심(서술 본문 없음)")
         )
@@ -1241,10 +1259,10 @@ def _lint_learning_path_fields(note: str) -> list[Finding]:
     return findings
 
 
-#: round-10 계약 §3 — text_post 팽창률 게이트 기본 임계(원문 대비 배율 상한).
+#: text_post 팽창률 게이트 기본 임계(원문 대비 배율 상한).
 _INFLATION_MAX_RATIO = 4.0
 
-#: round-10 계약 §3 — 초단문 원문에도 8섹션 서식 여유를 주는 floor(문자 수).
+#: 초단문 원문에도 8섹션 서식 여유를 주는 floor(문자 수).
 _INFLATION_MIN_CHARS = 4000
 
 
@@ -1257,11 +1275,11 @@ def check_inflation_ratio(
 ) -> Finding | None:
     """`text_post` 산출물이 원문 대비 팽창 임계를 넘는지 결정적으로 판정한다.
 
-    round-10 계약 §3 — `run_gates`(전사 경로 4종 게이트)의 일부가 **아니다**.
+    `run_gates`(전사 경로 4종 게이트)의 일부가 **아니다**.
     `note_pipe.py::run()`이 `source_kind == "text_post"`일 때만 하네스 실행
     직후 직접 호출하는 post-hoc 게이트다(transcript 경로는 호출 자체가 없음).
 
-    round-09에서 deepseek 계열이 원문 대비 6~15배 팽창(대량 창작 확정)한 것이
+    과거 deepseek 계열이 원문 대비 6~15배 팽창(대량 창작 확정)한 것이
     임계 산정 근거다. `max(source_chars * max_ratio, min_chars)`를 초과하면
     hard fail — floor(`min_chars`)가 없으면 초단문 원문에서 정상적인 8섹션
     서식 비용까지 과차단할 위험이 있다.
@@ -1279,8 +1297,8 @@ def check_inflation_ratio(
     """
     if not source_text.strip():
         # source_text가 비어 있으면 배율 계산 자체가 무의미하다(0 * ratio는
-        # 항상 min_chars 이하를 "통과"시켜버리는 논리적 허점 — 사전 패널
-        # A-P1-1 fold). 현재 호출 경로(build_text_post_source)는 빈 body_text를
+        # 항상 min_chars 이하를 "통과"시켜버리는 논리적 허점.
+        # 현재 호출 경로(build_text_post_source)는 빈 body_text를
         # 이미 상류에서 막지만, 이 함수는 독립 테스트 가능한 순수 함수이므로
         # 방어적으로 처리한다.
         return Finding(
@@ -1333,7 +1351,7 @@ def _closed_code_fence_spans(source: str) -> list[tuple[int, int, str]]:
 def _literal_artifact_blocks(source: str) -> list[str]:
     """수집된 원문 중 요약 대신 실물 보존이 필요한 핵심 자료 블록을 찾는다.
 
-    rule-fix §3-2: `_LITERAL_ARTIFACT_START_RE` 단독 매칭은 GitHub 메뉴·일반 산문
+    `_LITERAL_ARTIFACT_START_RE` 단독 매칭은 GitHub 메뉴·일반 산문
     오탐을 유발하므로 폐기했다. 닫힌 코드펜스 내부 또는 줄머리 명시적
     `prompt:`/`프롬프트:` 라벨 직후 블록(최소 `_LITERAL_ARTIFACT_MIN_CHARS`자)만
     핵심 자료(`core_artifact`)로 인정한다.
@@ -1393,6 +1411,69 @@ def _literal_artifact_tokens(text: str) -> set[str]:
     return {token.casefold() for token in _LITERAL_ARTIFACT_TOKEN_RE.findall(text)}
 
 
+def _count_hierarchical_artifact_units(note: str, artifacts: list[str]) -> int:
+    """계층 노트에서 원문 핵심 자료와 1:1 대응하는 독립 보존 블록 수를 센다(최대 이분 매칭)."""
+    artifact_token_sets = [_literal_artifact_tokens(a) for a in artifacts]
+
+    def _matched_artifact_indices(text: str) -> list[int]:
+        tokens = _literal_artifact_tokens(text)
+        return [
+            idx
+            for idx, at in enumerate(artifact_token_sets)
+            if at and (len(at & tokens) / len(at)) >= _LITERAL_ARTIFACT_TOKEN_COVERAGE
+        ]
+
+    artifact_units = _literal_artifact_blocks(note)
+    candidates: list[list[int]] = []
+    matched_unit_texts: list[str] = []
+    for unit in artifact_units:
+        hits = _matched_artifact_indices(unit)
+        if hits:
+            candidates.append(hits)
+            matched_unit_texts.append(unit)
+
+    # 코드펜스/명시적 라벨이 없는 번호 항목으로 자료를 보존한 경우까지 독립 단위로 인정한다.
+    fenced_spans = _closed_code_fence_spans(note)
+    fenced_pairs = [(fs, fe) for fs, fe, _ in fenced_spans]
+    numbered_matches = [
+        m for m in _NUMBERED_ITEM_RE.finditer(note)
+        if not _span_overlaps_any(m.start(), m.end(), fenced_pairs)
+    ]
+    for idx, m in enumerate(numbered_matches):
+        seg_end = (
+            numbered_matches[idx + 1].start()
+            if idx + 1 < len(numbered_matches)
+            else len(note)
+        )
+        seg_text = note[m.start():seg_end]
+        # 이미 코드펜스/라벨 블록으로 집계된 단위가 안에 든 번호 항목은 이중 집계하지 않는다.
+        if any(unit in seg_text for unit in matched_unit_texts):
+            continue
+        hits = _matched_artifact_indices(seg_text)
+        if hits:
+            candidates.append(hits)
+
+    # 중복 수록된 동일 자료가 서로 다른 원문 자료 칸을 부풀리지 않도록 1:1 최대 이분 매칭.
+    matched_art_to_unit: dict[int, int] = {}
+
+    def _augment(unit_idx: int, visited: set[int]) -> bool:
+        for art_idx in candidates[unit_idx]:
+            if art_idx in visited:
+                continue
+            visited.add(art_idx)
+            prev_unit = matched_art_to_unit.get(art_idx)
+            if prev_unit is None or _augment(prev_unit, visited):
+                matched_art_to_unit[art_idx] = unit_idx
+                return True
+        return False
+
+    matched_count = 0
+    for unit_idx in range(len(candidates)):
+        if _augment(unit_idx, set()):
+            matched_count += 1
+    return matched_count
+
+
 def check_literal_artifacts(source: str, note: str) -> tuple[list[Finding], str]:
     """핵심 지시문이 번호 붙은 원문 보존 블록으로 남았는지 확인한다.
 
@@ -1407,6 +1488,51 @@ def check_literal_artifacts(source: str, note: str) -> tuple[list[Finding], str]
     findings: list[Finding] = []
     section = _LITERAL_ARTIFACT_SECTION_RE.search(note)
     if section is None:
+        if extract_topic_lines(note):
+            # 계층 노트는 고정 ## 섹션 없이도 해당 키워드 아래 독립 코드 블록/항목으로 보존할 수 있다.
+            preserved_units = _count_hierarchical_artifact_units(note, artifacts)
+            if preserved_units == 0:
+                return [
+                    Finding(
+                        kind="core_artifact",
+                        detail=(
+                            f"원문 핵심 자료 {len(artifacts)}개를 독립 코드 블록이나 "
+                            "항목으로 보존하지 않았습니다"
+                        ),
+                        context=artifacts[0][:180],
+                    )
+                ], f"0/{len(artifacts)}"
+            if preserved_units < len(artifacts):
+                findings.append(
+                    Finding(
+                        kind="core_artifact",
+                        detail=(
+                            f"원문 핵심 자료 {len(artifacts)}개 중 독립 보존 블록은 "
+                            f"{preserved_units}개입니다"
+                        ),
+                        context=artifacts[0][:180],
+                    )
+                )
+            note_tokens = _literal_artifact_tokens(note)
+            covered = 0
+            for index, artifact in enumerate(artifacts, start=1):
+                artifact_tokens = _literal_artifact_tokens(artifact)
+                shared = len(artifact_tokens & note_tokens)
+                ratio = shared / len(artifact_tokens) if artifact_tokens else 1.0
+                if ratio >= _LITERAL_ARTIFACT_TOKEN_COVERAGE:
+                    covered += 1
+                    continue
+                findings.append(
+                    Finding(
+                        kind="core_artifact",
+                        detail=(
+                            f"{index}번 핵심 자료 실물 보존 부족: 중요 토큰 {shared}/"
+                            f"{len(artifact_tokens)} ({ratio:.0%})"
+                        ),
+                        context=artifact[:180],
+                    )
+                )
+            return findings, f"{covered}/{len(artifacts)}"
         return [
             Finding(
                 kind="core_artifact",
@@ -1469,9 +1595,53 @@ def _source_urls(text: str) -> list[str]:
     return urls
 
 
+def _normalize_url_host(host: str) -> str:
+    """RFC 3986 원칙대로 호스트만 소문자화·IDNA 정규화한다(IPv6 대괄호 보존)."""
+    if not host:
+        return ""
+    if host.startswith("[") and host.endswith("]"):
+        return host.lower()
+    lowered = host.lower()
+    try:
+        return lowered.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return lowered
+
+
 def _canonical_url(url: str) -> str:
-    """Compare source and note URLs without treating their optional scheme as content."""
-    return re.sub(r"^https?://", "", url, flags=re.IGNORECASE).rstrip("/").casefold()
+    """URL 비교 키를 만든다 — 선택적 http(s) scheme과 호스트만 정규화하고 경로·쿼리·프래그먼트 대소문자는 보존한다."""
+    raw = url.strip()
+    if not raw:
+        return ""
+    has_scheme = bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", raw))
+    is_http = bool(re.match(r"^https?://", raw, flags=re.IGNORECASE))
+    is_proto_rel = raw.startswith("//")
+    parse_target = raw if (has_scheme or is_proto_rel) else f"https://{raw}"
+    try:
+        parts = urlsplit(parse_target)
+    except ValueError:
+        return raw.rstrip("/")
+    # urlsplit은 '\'를 경로 구분자로 보지 않아 netloc에 흡수하므로 첫 '\' 이후를 분리해 경로 대소문자를 보존한다.
+    netloc_raw, bs, bs_rest = parts.netloc.partition("\\")
+    userinfo, sep, hostport = netloc_raw.rpartition("@")
+    if hostport.startswith("["):
+        bracket_end = hostport.find("]")
+        if bracket_end != -1:
+            norm_hostport = (
+                _normalize_url_host(hostport[: bracket_end + 1])
+                + hostport[bracket_end + 1 :]
+            )
+        else:
+            norm_hostport = hostport.lower()
+    else:
+        host, colon, port = hostport.partition(":")
+        norm_hostport = f"{_normalize_url_host(host)}{colon}{port}"
+    netloc = f"{userinfo}{sep}{norm_hostport}{bs}{bs_rest}"
+    path = parts.path.rstrip("/")
+    if not has_scheme or is_http:
+        rebuilt = urlunsplit(("", netloc, path, parts.query, parts.fragment))
+        return rebuilt[2:] if rebuilt.startswith("//") else rebuilt
+    return urlunsplit((parts.scheme.lower(), netloc, path, parts.query, parts.fragment))
 
 
 def _matching_url_position(text: str, source_url: str) -> tuple[int, str]:
@@ -1501,12 +1671,18 @@ def _url_section_bodies(note: str) -> list[str]:
 def _explanation_below(section_body: str, line_end: int) -> str:
     """URL 줄 다음에 이어지는 같은 항목의 설명 줄을 모은다.
 
-    빈 줄이나 새 URL을 만나면 항목이 끝난 것으로 본다.
+    빈 줄, 새 URL, 새 볼드 키워드 불릿, 주제 줄, 헤딩을 만나면 항목이 끝난 것으로 본다.
     """
     collected: list[str] = []
     for line in section_body[line_end:].splitlines()[1:]:
         stripped = line.strip()
-        if not stripped or _SOURCE_URL_RE.search(stripped):
+        if (
+            not stripped
+            or _SOURCE_URL_RE.search(stripped)
+            or parse_bold_bullet(line) is not None
+            or parse_topic_line(line) is not None
+            or _HEADING_RE.match(line) is not None
+        ):
             break
         collected.append(stripped.lstrip("-—* ").strip())
         if len(collected) >= 3:
@@ -1514,13 +1690,54 @@ def _explanation_below(section_body: str, line_end: int) -> str:
     return " ".join(collected)
 
 
+def _iter_bold_keyword_blocks_outside_fences(
+    note: str, *, skip_line_indices: set[int] | None = None
+) -> list[tuple[int, str, str]]:
+    """닫힌 코드펜스 밖의 볼드 키워드 블록 `(줄번호, 키워드, 본문)` 목록을 반환한다."""
+    lines = note.splitlines()
+    fence_spans = _closed_code_fence_spans(note)
+    fenced_lines: set[int] = set()
+    off = 0
+    for idx, raw in enumerate(note.splitlines(keepends=True)):
+        if any(fs <= off < fe for fs, fe, _ in fence_spans):
+            fenced_lines.add(idx)
+        off += len(raw)
+
+    blocks: list[tuple[int, str, str]] = []
+    n = len(lines)
+    for i, line in enumerate(lines):
+        if i in fenced_lines or (skip_line_indices and i in skip_line_indices):
+            continue
+        parsed = parse_bold_bullet(line)
+        if parsed is None:
+            continue
+        indent, keyword, desc = parsed
+        collected = [desc] if desc else []
+        for j in range(i + 1, n):
+            if j in fenced_lines:
+                collected.append(lines[j])
+                continue
+            nxt = lines[j]
+            if not nxt.strip():
+                collected.append("")
+                continue
+            if parse_topic_line(nxt) is not None or _HEADING_RE.match(nxt) is not None:
+                break
+            nxt_indent = _indent_width(nxt[: len(nxt) - len(nxt.lstrip(" \t"))])
+            if nxt_indent <= indent:
+                break
+            collected.append(nxt)
+        blocks.append((i, keyword, "\n".join(collected)))
+    return blocks
+
+
 def _find_bare_filenames_in_url_sections(note: str) -> list[tuple[str, str]]:
-    """링크 전용 `## ` 섹션에 URL 대신 bare filename(예: `eslint.config.js`)이 들어갔는지 찾는다."""
+    """링크 전용 `## ` 섹션 및 계층 `- **참고 링크**` 키워드 아래 bare filename을 찾는다."""
     flagged: list[tuple[str, str]] = []
-    for section in _LINK_ONLY_SECTION_RE.finditer(note):
-        next_h2 = re.search(r"(?m)^##\s+", note[section.end():])
-        end = section.end() + next_h2.start() if next_h2 is not None else len(note)
-        body = note[section.end():end]
+    seen_flagged: set[tuple[str, str]] = set()
+    covered_lines: set[int] = set()
+
+    def _scan_body(body: str) -> None:
         in_fence = False
         fence_char = ""
         fence_len = 0
@@ -1545,8 +1762,308 @@ def _find_bare_filenames_in_url_sections(note: str) -> list[tuple[str, str]]:
                 continue
             m_file = _BARE_FILENAME_ENTRY_RE.match(stripped)
             if m_file is not None:
-                flagged.append((m_file.group("name"), stripped[:180]))
+                item = (m_file.group("name"), stripped[:180])
+                if item not in seen_flagged:
+                    seen_flagged.add(item)
+                    flagged.append(item)
+
+    for section in _LINK_ONLY_SECTION_RE.finditer(note):
+        next_h2 = re.search(r"(?m)^##\s+", note[section.end():])
+        end = section.end() + next_h2.start() if next_h2 is not None else len(note)
+        start_line = note.count("\n", 0, section.start())
+        end_line = note.count("\n", 0, end)
+        covered_lines.update(range(start_line, end_line + 1))
+        _scan_body(note[section.end():end])
+
+    for _line_idx, keyword, body in _iter_bold_keyword_blocks_outside_fences(
+        note, skip_line_indices=covered_lines
+    ):
+        if _LINK_ONLY_KEYWORD_RE.search(keyword):
+            _scan_body(body)
     return flagged
+
+
+_PROMO_MEMBERSHIP_URL_RE = re.compile(
+    r"(?:^|[./])youtube\.com/(?:channel/[^/\s]+|@[^/\s]+|c/[^/\s]+)/join(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+def _is_bookstore_product_url(url: str) -> bool:
+    """온라인 서점 도서 상세 페이지 URL 여부를 호스트·경로 기준으로 판정한다."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path.lower()
+    if (host == "kyobobook.co.kr" or host.endswith(".kyobobook.co.kr")) and path.startswith("/detail/"):
+        return True
+    if (host == "yes24.com" or host.endswith(".yes24.com")) and path.startswith("/product/goods/"):
+        return True
+    if (host == "aladin.co.kr" or host.endswith(".aladin.co.kr")) and (
+        path == "/shop/wproduct.aspx" or path.startswith("/shop/wproduct/")
+    ):
+        return True
+    if host == "book.naver.com" and path.startswith("/bookdb/"):
+        return True
+    return False
+
+
+_PROMO_SEGMENT_SEP_RE = re.compile(r"[|·;／,]|[ \t]+[/—–-][ \t]+")
+_PROMO_URL_GLUE_SEP_RE = re.compile(r"[,;|·／](?=https?://)", re.IGNORECASE)
+_PROMO_PAREN_RE = re.compile(r"[（(][^()（）]*[）)]")
+# 종결구(라벨 끝 주 목적어) 기준 판정: 기술 수식어가 앞에 있어도 홍보 행동으로 끝나면 홍보,
+# 홍보 수식어가 앞에 있어도 기술 문서·저장소·SDK·구현체 등으로 끝나면 기술 링크로 본다.
+_PROMO_TECH_HEAD_RE = re.compile(
+    r"(?:"
+    r"공식\s*(?:문서|(?:기술\s*)?블로그(?:\s*(?:링크|바로가기|안내|주소))?|API(?![A-Za-z0-9])|SDK(?![A-Za-z0-9])|CLI(?![A-Za-z0-9])|가이드|매뉴얼|저장소|레포|리포)|"
+    r"(?<![A-Za-z0-9])(?:API|SDK|CLI)\s*문서|"
+    r"개발(?:자)?\s*문서|(?:개발(?:자)?|기술)\s*블로그(?:\s*(?:링크|바로가기|안내|주소))?|설계\s*문서|시스템\s*설계기|"
+    r"(?:오픈\s*소스|코드)\s*저장소|저장소|레포|리포|"
+    r"서버\s*구현(?:체)?|구현체|소스\s*코드|분석\s*도구|"
+    r"라이브러리|프레임워크|"
+    r"(?<![A-Za-z0-9])(?:API|SDK|CLI)"
+    r")$",
+    re.IGNORECASE,
+)
+_PROMO_BLOG_END_RE = re.compile(
+    r"블로그(?:\s*(?:링크|바로가기|안내|주소))?$",
+    re.IGNORECASE,
+)
+_PROMO_TECH_BLOG_MOD_RE = re.compile(
+    r"기술|개발(?:자)?|엔지니어링|프론트엔드|백엔드|보안|리서치|아키텍처|원문|참고"
+    r"|(?<![A-Za-z0-9])(?:engineering|tech|official|dev(?:eloper)?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_PROMO_HEAD_RE = re.compile(
+    r"(?:"
+    r"(?:저서|책|도서)\s*(?:구매|판매|주문)(?:\s*(?:링크|안내|페이지|사이트|보기|바로가기))?|"
+    r"(?:저서|책|도서)\s*(?:안내|링크|보기|바로가기)|"
+    r"구매\s*(?:링크|하기|처|페이지|사이트|바로가기)|"
+    r"유료\s*강의(?:\s*(?:신청|등록))?(?:\s*(?:안내|링크|페이지|바로가기))?|"
+    r"수강\s*신청(?:\s*(?:안내|링크|페이지|바로가기))?|"
+    r"멤버[십쉽]\s*(?:가입|신청)(?:\s*(?:링크|안내|페이지|바로가기))?|"
+    r"멤버[십쉽]\s*(?:링크|안내|바로가기)|"
+    r"채널\s*가입(?:\s*(?:링크|안내|페이지|바로가기))?|"
+    r"후원(?:\s*(?:링크|하기|페이지|안내|계좌))?|"
+    r"뉴스레터\s*(?:구독|신청)(?:\s*(?:링크|하기|페이지))?|"
+    r"(?:채널\s*)?구독\s*(?:하기|링크|버튼|바로가기)|"
+    r"팔로우\s*(?:하기|링크)|"
+    r"(?:작가|저자|운영자|제작자|개인)\s*(?:유튜브\s*채널|블로그|SNS|인스타그램|홈페이지)(?:\s*(?:링크|바로가기|안내|주소))?|"
+    r"유튜브\s*채널(?:\s*(?:링크|바로가기|구독|안내|주소))?|"
+    r"블로그(?:\s*(?:링크|바로가기|안내|주소))?|"
+    r"인스타그램(?:\s*(?:링크|바로가기|팔로우|안내|주소))?|"
+    r"오픈\s*채팅(?:방|\s*(?:참여|입장|가입))?(?:\s*(?:링크|바로가기|안내|주소))?"
+    r")(?:[,:：\s]+(?:특별판|개정판|초판|한정판|전자책|종이책|할인|특가|혜택|모집|쿠폰|이벤트|참고))*$",
+    re.IGNORECASE,
+)
+_PROMO_URL_TOKEN_RE = re.compile(r"\x00U(\d+)\x00")
+_PROMO_PUNCT_ONLY_RE = re.compile(r"[\s:：,.;—–\-/|()（）]+")
+
+
+def _is_promo_label(label: str) -> bool:
+    """라벨 끝(주 목적/종결구) 기준으로 홍보 링크 여부를 판정한다."""
+    norm = label.rstrip(" \t:：,.;—–-|/()（）")
+    if not norm:
+        return False
+    if _PROMO_TECH_HEAD_RE.search(norm):
+        return False
+    if _PROMO_BLOG_END_RE.search(norm) and _PROMO_TECH_BLOG_MOD_RE.search(norm):
+        return False
+    return _PROMO_HEAD_RE.search(norm) is not None
+
+
+def _trimmed_source_url_matches(text: str) -> list[tuple[int, int, str]]:
+    """URL 끝 문장부호와 `[,;|·／](?=https?://)`로 붙은 복수 URL 경계를 분리한 `(start, end, url)` 목록."""
+    matches: list[tuple[int, int, str]] = []
+    for m in _SOURCE_URL_RE.finditer(text):
+        raw = m.group(0)
+        offset = 0
+        for part in _PROMO_URL_GLUE_SEP_RE.split(raw):
+            trimmed = part.rstrip(".,;:!?，。`")
+            if trimmed:
+                start = m.start() + offset
+                matches.append((start, start + len(trimmed), trimmed))
+            offset += len(part) + 1
+    return matches
+
+
+def _split_segments_between_spans(
+    text: str, spans: list[tuple[int, int]]
+) -> list[tuple[int, int, str]]:
+    """괄호 깊이 0·스팬 밖의 구분자 중 앞뒤 양쪽에 스팬이 모두 있는 경우에만 분리한다."""
+    depths: list[int] = []
+    depth = 0
+    for ch in text:
+        if ch in "(（":
+            depths.append(depth)
+            depth += 1
+        elif ch in ")）":
+            depth = max(0, depth - 1)
+            depths.append(depth)
+        else:
+            depths.append(depth)
+    cuts = [0]
+    for sep_m in _PROMO_SEGMENT_SEP_RE.finditer(text):
+        pos = sep_m.start()
+        end = sep_m.end()
+        if depths[pos] > 0:
+            continue
+        if any(s < end and pos < e for s, e in spans):
+            continue
+        has_left = any(e <= pos for _s, e in spans)
+        has_right = any(s >= end for s, _e in spans)
+        if not (has_left and has_right):
+            continue
+        cuts.append(pos)
+        cuts.append(end)
+    cuts.append(len(text))
+    segments: list[tuple[int, int, str]] = []
+    for idx in range(0, len(cuts), 2):
+        seg_start = cuts[idx]
+        seg_end = cuts[idx + 1]
+        if seg_start < seg_end:
+            segments.append((seg_start, seg_end, text[seg_start:seg_end]))
+    return segments
+
+
+def _split_line_segments_outside_urls(line: str) -> list[tuple[int, int, str]]:
+    """괄호 깊이 0·URL 범위 밖에서 앞뒤 양쪽에 URL이 모두 있는 구분자로만 줄을 분리한다."""
+    url_spans = [(s, e) for s, e, _u in _trimmed_source_url_matches(line)]
+    return _split_segments_between_spans(line, url_spans)
+
+
+def _extract_local_url_label(text: str, target_idx: int) -> str:
+    """플레이스홀더(`\x00U{i}\x00`)가 치환된 세그먼트에서 대상 URL의 국소 라벨만 추출한다.
+
+    - 대상 URL이 괄호 안에 있고 괄호 내부에 URL 외 실질 라벨이 있으면 괄호 내부만 판정한다
+      (그 안에 복수 URL이 있으면 괄호 내부 구분자로 추가 분리).
+    - 괄호 내부가 URL 단독일 때만 괄호를 벗기고 바깥 문맥을 참조한다.
+    - 같은 세그먼트 안에 URL이 2개 이상 남아 있으면 인접 URL 사이 간격 소유권을 가리고,
+      gap이 공백뿐이면서 앞쪽 URL이 홍보 라벨을 가졌고 뒤쪽 URL 자체 라벨이 없으면 앞 라벨을 상속한다.
+    """
+    target_tok = f"\x00U{target_idx}\x00"
+    work = text
+    while True:
+        # 중첩된 비-대상 괄호(예: `(도서 구매 (특별판): <URL>)`)를 먼저 지워
+        # 대상 URL을 감싸는 바깥 괄호가 드러나도록 한다.
+        stripped = _PROMO_PAREN_RE.sub(
+            lambda pm: pm.group(0) if target_tok in pm.group(0) else " ",
+            work,
+        )
+        if stripped != work:
+            work = stripped
+            continue
+        enclosing = next(
+            (pm for pm in _PROMO_PAREN_RE.finditer(work) if target_tok in pm.group(0)),
+            None,
+        )
+        if enclosing is None:
+            break
+        inner = enclosing.group(0)[1:-1]
+        meaningful = _PROMO_PUNCT_ONLY_RE.sub("", _PROMO_URL_TOKEN_RE.sub(" ", inner))
+        if meaningful:
+            # 괄호 안에 실질 텍스트가 있으면 바깥 문맥을 섞지 않고 괄호 내부만 사용한다.
+            work = inner
+            continue
+        # 괄호 내부가 URL 단독이면 괄호 문자만 제거해 바깥 라벨을 참조한다.
+        work = f"{work[:enclosing.start()]} {inner} {work[enclosing.end():]}"
+
+    # 괄호를 벗긴 뒤 내부에 복수 URL이 구분자(쉼표 등)로 나뉘어 있으면 해당 URL 세그먼트만 고른다.
+    tok_spans = [(m.start(), m.end()) for m in _PROMO_URL_TOKEN_RE.finditer(work)]
+    inner_segments = _split_segments_between_spans(work, tok_spans)
+    for _s, _e, sub_seg in inner_segments:
+        if target_tok in sub_seg:
+            work = sub_seg
+            break
+
+    toks = list(_PROMO_URL_TOKEN_RE.finditer(work))
+    if len(toks) <= 1:
+        return _PROMO_URL_TOKEN_RE.sub(" ", work).strip()
+
+    pos = next((i for i, tm in enumerate(toks) if tm.group(0) == target_tok), -1)
+    if pos < 0:
+        return ""
+
+    # 1단계: 비공백 gap 소유권 배정(콜론 종료는 뒤 URL, 앞 왼쪽 비고 맨 뒤 라벨 있으면 앞 URL, 그 외 뒤 URL).
+    left_parts: list[str] = [""] * len(toks)
+    right_parts: list[str] = [""] * len(toks)
+    left_parts[0] = work[: toks[0].start()]
+    right_suffix = work[toks[-1].end() :]
+    right_parts[-1] = right_suffix
+    has_right_suffix = bool(right_suffix.strip())
+    gaps: list[str] = []
+    for i in range(len(toks) - 1):
+        between = work[toks[i].end() : toks[i + 1].start()]
+        gaps.append(between)
+        stripped_between = between.strip()
+        if not stripped_between:
+            continue
+        if stripped_between.endswith((":", "：")):
+            right_or_next = True
+        elif not left_parts[i].strip() and has_right_suffix:
+            right_or_next = False
+        else:
+            right_or_next = True
+        if right_or_next:
+            left_parts[i + 1] = between
+        else:
+            right_parts[i] = between
+
+    # 2단계: gap이 공백뿐이고 앞쪽 URL이 홍보 라벨이며 뒤쪽 URL 자체 라벨이 없으면 앞 라벨 상속.
+    for i, between in enumerate(gaps):
+        if between.strip():
+            continue
+        if left_parts[i + 1].strip() or right_parts[i + 1].strip():
+            continue
+        prev_label = f"{left_parts[i]} {right_parts[i]}".strip()
+        if _is_promo_label(prev_label):
+            left_parts[i + 1] = left_parts[i] if left_parts[i].strip() else right_parts[i]
+
+    return f"{left_parts[pos]} {right_parts[pos]}".strip()
+
+
+def _is_promotional_source_url(url: str, source: str) -> bool:
+    """원문 설명란의 책 구매·멤버십 가입·뉴스레터/구독·채널 홍보 링크 여부를 판별한다.
+
+    같은 줄에 복수 URL이 있을 때 괄호 깊이 0·양쪽 URL 조건으로 국소 세그먼트를 분리하고,
+    괄호 안 URL은 괄호 내부(복수 URL 시 내부 구분자 분리, URL 단독 시 바깥 문맥)만 본다.
+    라벨 판정은 끝(주 목적/종결구) 기준으로 수행한다.
+    """
+    if _PROMO_MEMBERSHIP_URL_RE.search(url) or _is_bookstore_product_url(url):
+        return True
+    target = _canonical_url(url)
+    matched_verdicts: list[bool] = []
+    lines = source.splitlines()
+    for line_idx, line in enumerate(lines):
+        segments = _split_line_segments_outside_urls(line)
+        for _seg_start, _seg_end, seg in segments:
+            url_matches = _trimmed_source_url_matches(seg)
+            target_indices = [
+                i for i, (_s, _e, raw_u) in enumerate(url_matches) if _canonical_url(raw_u) == target
+            ]
+            if not target_indices:
+                continue
+            parts: list[str] = []
+            cursor = 0
+            for i, (s, e, _raw_u) in enumerate(url_matches):
+                parts.append(seg[cursor:s])
+                parts.append(f"\x00U{i}\x00")
+                cursor = e
+            parts.append(seg[cursor:])
+            masked = "".join(parts)
+            seg_is_url_only = not _PROMO_PUNCT_ONLY_RE.sub(
+                "", _PROMO_URL_TOKEN_RE.sub(" ", masked)
+            )
+            prev_label = ""
+            if len(segments) == 1 and len(url_matches) == 1 and seg_is_url_only and line_idx > 0:
+                prev_line = lines[line_idx - 1].strip()
+                if prev_line and not _trimmed_source_url_matches(prev_line):
+                    prev_label = prev_line
+            for idx in target_indices:
+                label = _extract_local_url_label(masked, idx)
+                if not _PROMO_PUNCT_ONLY_RE.sub("", label) and prev_label:
+                    label = prev_label
+                matched_verdicts.append(_is_promo_label(label))
+    return bool(matched_verdicts) and all(matched_verdicts)
 
 
 def check_source_urls(source: str, note: str) -> tuple[list[Finding], str]:
@@ -1566,15 +2083,22 @@ def check_source_urls(source: str, note: str) -> tuple[list[Finding], str]:
         return findings, "0/0"
 
     sections = _url_section_bodies(note)
-    if not sections:
+    if extract_topic_lines(note):
+        # 계층 노트는 맨 끝 ## 참고 링크와 키워드 직결 URL이 공존할 수 있으므로
+        # ## 참고 링크 유무와 무관하게 코드펜스를 제외한 본문 전체를 검색 대상으로 삼는다.
+        sections = [_strip_fences(note)]
+    elif not sections:
+        required_urls = [u for u in urls if not _is_promotional_source_url(u, source)]
+        if not required_urls:
+            return findings, "0/0"
         findings.append(
             Finding(
                 kind="source_url",
-                detail=f"원문 URL {len(urls)}개를 설명과 함께 남긴 링크 섹션이 없습니다",
-                context=urls[0],
+                detail=f"원문 URL {len(required_urls)}개를 설명과 함께 남긴 링크 섹션이 없습니다",
+                context=required_urls[0],
             )
         )
-        return findings, f"0/{len(urls)}"
+        return findings, f"0/{len(required_urls)}"
 
     # 제목만 보고 첫 매칭을 고르면 "## 복사용 핵심 자료"처럼 URL이 없는 섹션이
     # 진짜 "## 링크와 원문 설명"보다 앞에 있을 때 0/N이 된다(2026-09-04 실측:
@@ -1582,9 +2106,14 @@ def check_source_urls(source: str, note: str) -> tuple[list[Finding], str]:
     # 같은 지적이 반복돼 예산만 소모했다). 후보 전부에서 URL을 찾는다.
     section_body = "\n".join(sections)
     covered = 0
+    total = 0
     for url in urls:
         position, matched_url = _matching_url_position(section_body, url)
         if position < 0:
+            # 책 구매·멤버십 가입·채널 홍보 링크를 노트가 지침에 따라 뺀 경우는 누락으로 잡지 않는다.
+            if _is_promotional_source_url(url, source):
+                continue
+            total += 1
             findings.append(
                 Finding(
                     kind="source_url",
@@ -1593,6 +2122,7 @@ def check_source_urls(source: str, note: str) -> tuple[list[Finding], str]:
                 )
             )
             continue
+        total += 1
         line_start = section_body.rfind("\n", 0, position) + 1
         line_end = section_body.find("\n", position)
         if line_end < 0:
@@ -1614,32 +2144,35 @@ def check_source_urls(source: str, note: str) -> tuple[list[Finding], str]:
             )
             continue
         covered += 1
-    return findings, f"{covered}/{len(urls)}"
+    return findings, f"{covered}/{total}"
 
 
-def _h2_sections_outside_fences(note: str) -> list[tuple[str, str]]:
-    """닫힌 코드펜스 밖의 `## ` 헤딩마다 (제목, 다음 헤딩 전까지의 본문) 쌍을 반환한다."""
+def _h2_sections_outside_fences(note: str) -> list[tuple[int, int, str, str]]:
+    """닫힌 코드펜스 밖의 `## ` 헤딩마다 `(start_line, end_line, title, body)`를 반환한다."""
     fenced_spans = _fenced_code_spans(note)
-    sections: list[tuple[str, str]] = []
+    sections: list[tuple[int, int, str, str]] = []
+    cur_start: int | None = None
     cur_title: str | None = None
     cur_lines: list[str] = []
     offset = 0
-    for line in note.splitlines(keepends=True):
+    lines = note.splitlines(keepends=True)
+    for line_idx, line in enumerate(lines):
         line_len = len(line)
         in_fence = _span_overlaps_any(offset, offset + line_len, fenced_spans)
         offset += line_len
         if not in_fence:
             m_h2 = _H2_LINE_RE.match(line.rstrip("\r\n"))
             if m_h2 is not None:
-                if cur_title is not None:
-                    sections.append((cur_title, "".join(cur_lines)))
+                if cur_title is not None and cur_start is not None:
+                    sections.append((cur_start, line_idx, cur_title, "".join(cur_lines)))
+                cur_start = line_idx
                 cur_title = m_h2.group("title").strip()
                 cur_lines = []
                 continue
         if cur_title is not None:
             cur_lines.append(line)
-    if cur_title is not None:
-        sections.append((cur_title, "".join(cur_lines)))
+    if cur_title is not None and cur_start is not None:
+        sections.append((cur_start, len(lines), cur_title, "".join(cur_lines)))
     return sections
 
 
@@ -1658,93 +2191,109 @@ def _is_ui_chrome_line(text: str) -> bool:
     return False
 
 
-def check_ocr_ui_dump_sections(note: str) -> list[Finding]:
-    """화면 캡처 버튼·메뉴·탭 글자를 그대로 옮긴 UI 덤프 절을 적발한다.
+def _evaluate_ui_dump_block(title: str, body: str, *, label: str) -> Finding | None:
+    """`## ` 절 또는 볼드 키워드 블록 하나가 OCR UI 덤프인지 판별한다."""
+    # 복사용 실물(프롬프트·템플릿·코드·명령어) 블록은 OCR 출처여도 보존 대상이다.
+    if _COPYABLE_ARTIFACT_SECTION_RE.search(title):
+        return None
 
-    복사용 프롬프트·템플릿·코드·명령어 섹션은 건드리지 않으며,
-    스스로 덤프임을 밝힌 제목 외에는 본문에 화면 글자(chrome_hits)가 실제로 몰려 있을 때만 적발한다.
+    # 스스로 덤프라고 밝힌 제목/키워드만 본문과 무관하게 적발한다.
+    if _EXPLICIT_OCR_UI_DUMP_HEADING_RE.search(title):
+        return Finding(
+            kind="ocr_ui_dump",
+            detail=(
+                f"화면 캡처 UI 덤프 항목({label})이 포함되어 있습니다 — "
+                "이 항목을 제거하고, 복사해 쓸 실제 프롬프트·명령어가 있으면 "
+                "해당 키워드 아래 코드 블록으로 옮기며 "
+                "본문 이해에 필요한 핵심 문구만 도구 설명 1줄로 녹이십시오."
+            ),
+            context=title,
+        )
+
+    if _QUOTED_REF_SECTION_RE.search(title):
+        return None
+    # 닫힌 코드펜스나 명시적 prompt:/프롬프트: 블록이 있는 항목은 복사용 자료로 보고 통과시킨다.
+    if _fenced_code_spans(body):
+        return None
+    if _LITERAL_ARTIFACT_LABEL_RE.search(body):
+        return None
+
+    items: list[str] = []
+    has_url_or_cmd = False
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        item = _LIST_PREFIX_RE.sub("", stripped).strip()
+        if not item:
+            continue
+        if _SOURCE_URL_RE.search(item) or _CLI_COMMAND_LINE_RE.search(item):
+            has_url_or_cmd = True
+            break
+        items.append(item)
+
+    if has_url_or_cmd or not items:
+        return None
+
+    short_non_prose = [
+        item
+        for item in items
+        if (len(item) <= 36 or (len(item) <= 80 and _UI_ROW_SEP_RE.search(item)))
+        and " — " not in item
+        and not _PROSE_END_RE.search(item)
+    ]
+    chrome_hits = [item for item in short_non_prose if _is_ui_chrome_line(item)]
+    has_ui_heading = _OCR_UI_DUMP_HEADING_RE.search(title) is not None
+    if has_ui_heading:
+        is_dump = (
+            len(items) >= 2
+            and len(chrome_hits) >= 2
+            and len(chrome_hits) / len(items) >= 0.5
+        )
+    else:
+        is_dump = (
+            len(items) >= 4
+            and len(short_non_prose) / len(items) >= 0.75
+            and len(chrome_hits) >= 2
+            and len(chrome_hits) / len(items) >= 0.35
+        )
+    if is_dump:
+        return Finding(
+            kind="ocr_ui_dump",
+            detail=(
+                f"버튼·메뉴 UI 덤프로 보이는 항목({label})이 포함되어 있습니다"
+                f"(UI 문구 {len(chrome_hits)}/{len(items)}줄) — "
+                "이 항목을 제거하고, 복사해 쓸 실제 프롬프트·명령어가 있으면 "
+                "해당 키워드 아래 코드 블록으로 옮기며 "
+                "본문 이해에 필요한 핵심 문구만 도구 설명 1줄로 녹이십시오."
+            ),
+            context=(title if has_ui_heading else ", ".join(chrome_hits[:5])[:180]),
+        )
+    return None
+
+
+def check_ocr_ui_dump_sections(note: str) -> list[Finding]:
+    """화면 캡처 버튼·메뉴·탭 글자를 그대로 옮긴 UI 덤프 절·계층 키워드를 적발한다.
+
+    복사용 프롬프트·템플릿·코드·명령어 항목은 건드리지 않으며,
+    스스로 덤프임을 밝힌 제목/키워드 외에는 본문에 화면 글자(chrome_hits)가 실제로 몰려 있을 때만 적발한다.
     """
     findings: list[Finding] = []
-    for title, body in _h2_sections_outside_fences(note):
-        # 복사용 실물(프롬프트·템플릿·코드·명령어) 섹션은 OCR 출처여도 보존 대상이다.
-        if _COPYABLE_ARTIFACT_SECTION_RE.search(title):
-            continue
+    flagged_h2_lines: set[int] = set()
 
-        # 스스로 덤프라고 밝힌 제목만 본문과 무관하게 적발한다.
-        if _EXPLICIT_OCR_UI_DUMP_HEADING_RE.search(title):
-            findings.append(
-                Finding(
-                    kind="ocr_ui_dump",
-                    detail=(
-                        f"화면 캡처 UI 덤프 절('## {title}')이 포함되어 있습니다 — "
-                        "이 절을 제거하고, 복사해 쓸 실제 프롬프트·명령어가 있으면 "
-                        "'## 원문 프롬프트/템플릿' 또는 '## 원문 명령어/코드'로 옮기며 "
-                        "본문 이해에 필요한 핵심 문구만 도구 설명 1줄로 녹이십시오."
-                    ),
-                    context=title,
-                )
-            )
-            continue
+    for start_line, end_line, title, body in _h2_sections_outside_fences(note):
+        hit = _evaluate_ui_dump_block(title, body, label=f"'## {title}'")
+        if hit is not None:
+            findings.append(hit)
+            # 적발된 해당 ## 절의 줄 범위만 스킵해 동일 제목의 다른 절 검사를 유지한다.
+            flagged_h2_lines.update(range(start_line, end_line))
 
-        if _QUOTED_REF_SECTION_RE.search(title):
-            continue
-        # 닫힌 코드펜스나 명시적 prompt:/프롬프트: 블록이 있는 절은 복사용 자료로 보고 통과시킨다.
-        if _fenced_code_spans(body):
-            continue
-        if _LITERAL_ARTIFACT_LABEL_RE.search(body):
-            continue
-
-        items: list[str] = []
-        has_url_or_cmd = False
-        for raw_line in body.splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            item = _LIST_PREFIX_RE.sub("", stripped).strip()
-            if not item:
-                continue
-            if _SOURCE_URL_RE.search(item) or _CLI_COMMAND_LINE_RE.search(item):
-                has_url_or_cmd = True
-                break
-            items.append(item)
-
-        if has_url_or_cmd or not items:
-            continue
-
-        short_non_prose = [
-            item
-            for item in items
-            if (len(item) <= 36 or (len(item) <= 80 and _UI_ROW_SEP_RE.search(item)))
-            and " — " not in item
-            and not _PROSE_END_RE.search(item)
-        ]
-        chrome_hits = [item for item in short_non_prose if _is_ui_chrome_line(item)]
-        has_ui_heading = _OCR_UI_DUMP_HEADING_RE.search(title) is not None
-        if has_ui_heading:
-            is_dump = (
-                len(items) >= 2
-                and len(chrome_hits) >= 2
-                and len(chrome_hits) / len(items) >= 0.5
-            )
-        else:
-            is_dump = (
-                len(items) >= 4
-                and len(short_non_prose) / len(items) >= 0.75
-                and len(chrome_hits) >= 2
-                and len(chrome_hits) / len(items) >= 0.35
-            )
-        if is_dump:
-            findings.append(
-                Finding(
-                    kind="ocr_ui_dump",
-                    detail=(
-                        f"버튼·메뉴 UI 덤프로 보이는 절('## {title}')이 포함되어 있습니다"
-                        f"(UI 문구 {len(chrome_hits)}/{len(items)}줄) — "
-                        "이 절을 제거하고, 본문 이해에 필요한 핵심 문구만 도구 설명 1줄로 녹이십시오."
-                    ),
-                    context=(title if has_ui_heading else ", ".join(chrome_hits[:5])[:180]),
-                )
-            )
+    for _line_idx, keyword, body in _iter_bold_keyword_blocks_outside_fences(
+        note, skip_line_indices=flagged_h2_lines
+    ):
+        hit = _evaluate_ui_dump_block(keyword, body, label=f"'- **{keyword}**'")
+        if hit is not None:
+            findings.append(hit)
     return findings
 
 
@@ -1813,12 +2362,12 @@ def run_gates(
 
     Args:
         plan_topic_count: 완전성 게이트 하한(개요 topics 수). None이면 검사 생략.
-        plan_topics: round-06 T3 — plan topic **이름** 리스트(선택). 주어지면
+        plan_topics: plan topic **이름** 리스트(선택). 주어지면
             `check_completeness`가 결측 topic 이름을 finding detail에 명시한다
-            (수렴 iter1 P0-2, `check_completeness` 참조).
+            (`check_completeness` 참조).
         enforce_topic_sections: False면 topic 1:1 섹션 계약을 적용하지 않는다.
             소스가 라벨 나열(D1)일 때 쓴다 — 라벨마다 섹션을 강제하면 채울 내용이
-            없어 정의를 지어내게 된다(round-33이 지목한 창작 경로). 나열은 나열로
+            없어 정의를 지어내게 된다(창작 유발 경로). 나열은 나열로
             두는 것이 정답이다.
         plan_topic_items: topic마다 `(제목, key_numbers+proper_nouns)` 쌍.
             주어지면 내용 기반 완전성(`_completeness_content`)을 추가로 돌린다 —
@@ -1829,6 +2378,28 @@ def run_gates(
             설명란 같은 다른 입력을 함께 실을 때 넘긴다 — 그 입력의 시각·번호가
             전사의 것으로 섞이지 않게 하기 위해서다. None이면 `transcript` 전체가 전사다.
     """
+    if has_no_topic_sentinel(note):
+        reason = extract_no_topic_reason(note)
+        return GateResult(
+            note=note,
+            findings=[Finding(kind="no_topic", detail=reason)],
+            meta={
+                "no_topic": True,
+                "no_topic_reason": reason,
+                "ts_total": 0,
+                "ts_verified": 0,
+                "ts_removed": 0,
+                "ts_normalized": 0,
+                "ts_bare_normalized": 0,
+                "transcript_ts_count": 0,
+                "completeness": None,
+                "structure_ok": False,
+                "literal_artifacts": "0/0",
+                "source_urls": "0/0",
+                "source_enumeration": "0/0",
+            },
+        )
+
     findings: list[Finding] = []
 
     is_text_post_without_timeline = timeline_source is None and _is_text_post_source(transcript)
@@ -1853,7 +2424,7 @@ def run_gates(
     # "전사에서 타임스탬프를 하나도 못 찾음"(파싱 실패/무타임스탬프 전사)과
     # "노트 타임스탬프가 전부 틀림"은 후속 조치가 다르다 — 전자를 구분 가능하게
     # meta에 전사 측 개수를 기록하고, 노트에 [t=]가 있는데 전사 측이 0이면
-    # 별도 finding으로 표면화한다(G5 silent-failure P2).
+    # 별도 finding으로 표면화한다.
     if not transcript_seconds and canonical_outside_fences:
         findings.append(
             Finding(
@@ -1878,32 +2449,33 @@ def run_gates(
         primary_timeline = primary_transcript
         timeline_isolated = primary_source_text is not None
 
+    body_note = strip_ai_supplement_boxes(verified_note)
     if structure_profile == "functional":
         if enforce_topic_sections:
             # 제목 대조가 "섹션을 만들었는가"를, 내용 대조가 "속을 채웠는가"를 잰다.
             completeness_findings = _completeness_functional(
-                verified_note, plan_topics or []
+                body_note, plan_topics or []
             ) + _completeness_content(
-                verified_note, plan_topic_items or [], primary_transcript
+                body_note, plan_topic_items or [], primary_transcript
             )
         else:
             completeness_findings = []
     else:
         completeness_findings = check_completeness(
-            verified_note, plan_topic_count, plan_topics=plan_topics
+            body_note, plan_topic_count, plan_topics=plan_topics
         )
     findings.extend(completeness_findings)
 
     if structure_profile == "functional":
-        structure_findings = _lint_structure_functional(verified_note)
+        structure_findings = _lint_structure_functional(body_note)
     else:
-        structure_findings = _lint_structure_legacy(verified_note)
+        structure_findings = _lint_structure_legacy(body_note)
     findings.extend(structure_findings)
 
     literal_artifact_findings, literal_artifacts_meta = check_literal_artifacts(
-        primary_transcript, verified_note
+        primary_transcript, body_note
     )
-    source_url_findings, source_urls_meta = check_source_urls(primary_transcript, verified_note)
+    source_url_findings, source_urls_meta = check_source_urls(primary_transcript, body_note)
     enumeration_source = (
         enumeration_source_text
         if enumeration_source_text is not None
@@ -1912,9 +2484,9 @@ def run_gates(
         )
     )
     source_enumeration_findings, source_enumeration_meta = check_source_enumeration(
-        enumeration_source, verified_note
+        enumeration_source, body_note
     )
-    ocr_ui_dump_findings = check_ocr_ui_dump_sections(verified_note)
+    ocr_ui_dump_findings = check_ocr_ui_dump_sections(body_note)
     findings.extend(literal_artifact_findings)
     findings.extend(source_url_findings)
     findings.extend(source_enumeration_findings)
@@ -1932,11 +2504,11 @@ def run_gates(
         completeness_meta: str | None = None
     elif structure_profile == "functional":
         matched_count = len(
-            _matched_functional_topics(verified_note, plan_topics or [])
+            _matched_functional_topics(body_note, plan_topics or [])
         )
         completeness_meta = f"{matched_count}/{plan_topic_count}"
     else:
-        section_count = _count_learning_path_sections(verified_note)
+        section_count = _count_learning_path_sections(body_note)
         completeness_meta = f"{section_count}/{plan_topic_count}"
 
     meta: dict[str, object] = {
@@ -1957,7 +2529,7 @@ def run_gates(
 
 
 # ---------------------------------------------------------------------------
-# round-33-H1 — 숫자 한정어 관문(전사 경로 구간별)
+# 숫자 한정어 관문(전사 경로 구간별)
 # ---------------------------------------------------------------------------
 #
 # 노트 문장에 숫자가 있으면, 그 문장의 시각 ±15초 전사에서 같은 숫자를 찾아
